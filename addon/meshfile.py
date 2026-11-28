@@ -147,6 +147,44 @@ def read_components(
     return component, count, indices[1]
 
 
+def read_bridge(data: bytes):
+    """The new vertices and ordered faces of a bridge, as raw arrays and an optional split."""
+    header, arrays = read(data)
+    counts = header.get("counts")
+    wrong = "not a file of components"
+    if header.get("kind") != "bridge" or not isinstance(counts, dict):
+        raise ValueError(wrong)
+    vertices, faces = counts.get("vertices"), counts.get("faces")
+    if type(vertices) is not int or vertices < 0 or type(faces) is not int or faces < 1:
+        raise ValueError(wrong)
+    split = None
+    if "split" in header:
+        split = header["split"]
+        if (
+            not isinstance(split, dict)
+            or type(split.get("edge")) is not int
+            or split["edge"] < 0
+            or type(split.get("vertex")) is not int
+            or not 0 <= split["vertex"] < vertices
+        ):
+            raise ValueError(wrong)
+        split = (split["edge"], split["vertex"])
+    result = {}
+    for name, kind, count in (
+        ("positions", "f32", 3 * vertices),
+        ("faceStart", "u32", faces + 1),
+        ("faceVertex", "u32", None),
+        ("sourceVertices", "u32", 4 * vertices),
+        ("sourceWeights", "f32", 4 * vertices),
+        ("like", "u32", faces),
+    ):
+        entry = arrays.get(name)
+        if not entry or entry[0] != kind or (count is not None and len(entry[1]) != count * 4):
+            raise ValueError(wrong)
+        result[name] = entry[1]
+    return faces, split, result
+
+
 def read_weights(data: bytes) -> tuple[int, memoryview, memoryview, memoryview]:
     """A weight edit's file, as the host writes it: how many weights, and for each its vertex (u32),
     its group by place in the edit's list of names (u16) and its value (f32), as raw little-endian

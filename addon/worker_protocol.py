@@ -56,6 +56,7 @@ TOPOLOGY = (
     "delete",
     "dissolve",
     "bridge",
+    "bridge_faces",
     "make_face",
     "fill",
 )
@@ -432,6 +433,9 @@ def _check_topology(op) -> dict:
         out["faces"] = [_whole(face, 0, MAX_VERTICES, "knife face") for face in faces]
         return out
     needed = {"op", "object", "count", "data", "file"}
+    if kind == "bridge_faces":
+        _fields(op, needed)
+        return {**out, **_component_file(op)}
     if kind in ("delete", "dissolve", "make_face"):
         needed.add("component")
         # A new edge or face is made of vertices or of edges.

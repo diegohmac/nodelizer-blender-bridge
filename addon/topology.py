@@ -27,7 +27,7 @@ import numpy as np
 from mathutils import Vector, kdtree
 
 from . import meshfile
-from .worker_protocol import RequestError
+from .worker_protocol import MAX_COORDINATE, RequestError
 
 # Modifiers that keep data for each vertex by its index, which a change of topology breaks.
 BOUND_MODIFIERS = {
@@ -174,8 +174,7 @@ def _knife(topology: Topology, op: dict) -> list[tuple[int, int, int]]:
     return runs
 
 
-def _components(op: dict, count: int) -> np.ndarray:
-    """An edit's components, read from its file and checked against the mesh."""
+def _component_data(op: dict) -> bytes:
     try:
         with open(op["file"], "rb") as handle:
             data = handle.read()
@@ -183,8 +182,13 @@ def _components(op: dict, count: int) -> np.ndarray:
         raise RequestError("the component file is missing", "op_invalid") from error
     if meshfile.digest(data) != op["data"]:
         _fail("the component file doesn't match its hash")
+    return data
+
+
+def _components(op: dict, count: int) -> np.ndarray:
+    """An edit's components, read from its file and checked against the mesh."""
     try:
-        component, total, raw = meshfile.read_components(data)
+        component, total, raw = meshfile.read_components(_component_data(op))
     except ValueError as error:
         raise RequestError(str(error), "op_invalid") from error
     if component != op["component"] or total != op["count"]:
@@ -195,6 +199,41 @@ def _components(op: dict, count: int) -> np.ndarray:
     if indices[-1] >= count:
         _fail("a component index is past the mesh")
     return indices
+
+
+def _check_bridge_faces(op: dict, topology: Topology):
+    data = _component_data(op)
+    try:
+        count, split, raw = meshfile.read_bridge(data)
+    except (TypeError, ValueError) as error:
+        raise RequestError("not a file of components", "op_invalid") from error
+    positions = np.frombuffer(raw["positions"], dtype="<f4").reshape(-1, 3)
+    start = np.frombuffer(raw["faceStart"], dtype="<u4").astype(np.int64)
+    corners = np.frombuffer(raw["faceVertex"], dtype="<u4")
+    sources = np.frombuffer(raw["sourceVertices"], dtype="<u4").reshape(-1, 4)
+    weights = np.frombuffer(raw["sourceWeights"], dtype="<f4").reshape(-1, 4)
+    like = np.frombuffer(raw["like"], dtype="<u4").view("<i4")
+    if count != op["count"] or start[0] != 0 or start[-1] != len(corners) or np.any(np.diff(start) < 3):
+        _fail("the component file doesn't match the edit")
+    if (
+        np.any(corners >= topology.vertices + len(positions))
+        or np.any(sources >= topology.vertices)
+        or np.any((like < -1) | (like >= topology.faces))
+        or (split is not None and split[0] >= topology.edges)
+    ):
+        _fail("a component index is past the mesh")
+    if not np.all(np.isfinite(positions)) or np.any(np.abs(positions) > MAX_COORDINATE):
+        _fail("a vertex is out of range")
+    if (
+        not np.all(np.isfinite(weights))
+        or np.any((weights < 0) | (weights > 1))
+        or np.any(np.abs(weights.sum(axis=1, dtype=np.float64) - 1) > 1e-6)
+    ):
+        _fail("the component file doesn't match the edit")
+    faces = [corners[a:b].tolist() for a, b in zip(start, start[1:])]
+    if any(len(set(face)) != len(face) for face in faces):
+        _fail("the component file doesn't match the edit")
+    return positions, faces, sources, weights, like, split
 
 
 def blocker(objects) -> str | None:
@@ -218,6 +257,9 @@ def check(op: dict, mesh, users, topology: Topology):
         return _ring(topology, op["edges"])
     if kind == "knife":
         return _knife(topology, op)
+    if kind == "bridge_faces":
+        basis = mesh.shape_keys.reference_key.name if mesh.shape_keys else None
+        return (*_check_bridge_faces(op, topology), basis)
     count = {
         "vertices": topology.vertices,
         "edges": topology.edges,
@@ -535,6 +577,64 @@ def _bridge(bm, op, indices):
     return {"component": "faces", "items": faces, "loops": loops}
 
 
+def _bridge_faces(bm, op, prepared):
+    positions, faces, sources, weights, like, split, basis_name = prepared
+    vertices = list(bm.verts)
+    references = list(bm.faces)
+    deform = bm.verts.layers.deform.active
+    shape_layers = bm.verts.layers.shape
+    shapes = shape_layers.values()
+    basis = shape_layers.get(basis_name) if basis_name is not None else None
+    split_edge = bm.edges[split[0]] if split is not None else None
+    for i, (position, indices, fractions) in enumerate(zip(positions, sources, weights)):
+        if split_edge is not None and i == split[1]:
+            seam, smooth = split_edge.seam, split_edge.smooth
+            other, vertex = bmesh.utils.edge_split(split_edge, split_edge.verts[0], 0.5)
+            other.seam = split_edge.seam = seam
+            other.smooth = split_edge.smooth = smooth
+            delta = Vector(position) - (vertex[basis] if basis is not None else vertex.co)
+            vertex.co = position
+            for shape in shapes:
+                vertex[shape] += delta
+        else:
+            vertex = bm.verts.new(position)
+            source = [(vertices[v], float(weight)) for v, weight in zip(indices, fractions) if weight]
+            if deform is not None:
+                blended = {}
+                for origin, fraction in source:
+                    for group, weight in origin[deform].items():
+                        blended[group] = blended.get(group, 0.0) + fraction * weight
+                for group, weight in blended.items():
+                    if weight > 0:
+                        vertex[deform][group] = weight
+            for shape in shapes:
+                at = vertex.co.copy()
+                for origin, fraction in source:
+                    rest = origin[basis] if basis is not None else origin.co
+                    at += (origin[shape] - rest) * fraction
+                vertex[shape] = at
+        vertices.append(vertex)
+    made = []
+    for indices, reference in zip(faces, like):
+        corners = [vertices[index] for index in indices]
+        new_edges = [bm.edges.get((a, b)) is None for a, b in zip(corners, corners[1:] + corners[:1])]
+        try:
+            face = bm.faces.new(corners)
+        except ValueError as error:
+            raise RequestError("nothing could be made of those", "op_failed") from error
+        if reference != -1:
+            beside = references[reference]
+            face.material_index = beside.material_index
+            face.smooth = beside.smooth
+        for i, is_new in enumerate(new_edges):
+            if is_new:
+                edge = bm.edges.get((corners[i], corners[(i + 1) % len(corners)]))
+                edge.seam = False
+                edge.smooth = True
+        made.append(face)
+    return {"component": "faces", "items": made, "loops": 2}
+
+
 def _make_face(bm, op, indices):
     """Blender's New Edge/Face from Vertices: an edge between two vertices, a face from three or
     more, or from edges that outline one. Vertices bring the edges between them along, as selecting
@@ -589,6 +689,7 @@ def _fill(bm, op, indices):
 
 _MAKE = {
     "bridge": _bridge,
+    "bridge_faces": _bridge_faces,
     "make_face": _make_face,
     "fill": _fill,
     "loop_cut": _loop_cut,

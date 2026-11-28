@@ -349,6 +349,30 @@ New faces take the material and shading of a face beside them, and each reports 
 edge) it made in `select`. One that makes nothing, like a bridge of edges that aren't two loops,
 fails with `op_failed`.
 
+`bridge_faces` builds a bridge from faces the host has already worked out:
+
+```json
+{"op": "bridge_faces", "object": "…", "count": 16, "data": "<sha256>", "file": "…"}
+```
+
+`count` is the number of new faces. The file uses the mesh layout with `kind: "bridge"` and
+`counts: { vertices, faces }`. `vertices` counts only the new vertices.
+
+| Name | Type | Length | What |
+| --- | --- | --- | --- |
+| `positions` | f32 | 3 × vertices | New vertex positions in the object's own space |
+| `faceStart` | u32 | faces + 1 | Where each face's corners start, with the total at the end |
+| `faceVertex` | u32 | Corner count | Vertices in face order, numbering new ones after the mesh's existing vertices |
+| `sourceVertices` | u32 | 4 × vertices | Which existing vertices each new vertex takes after |
+| `sourceWeights` | f32 | 4 × vertices | How much each source contributes, summing to 1 |
+| `like` | u32 | faces | An existing face to copy material and shading from, or `0xffffffff` |
+
+Source weights blend vertex group weights and shape key offsets from the basis. An optional
+`split: { edge, vertex }` in the header makes the given new vertex by splitting an existing edge
+at its middle. Blender blends the split vertex's data and keeps the seam and sharp marks on both
+halves. New faces keep their given winding and have default UVs. The report has `loops: 2` and
+selects the faces it made. An invalid or duplicate face leaves the mesh unchanged.
+
 Three change which objects the scene has, or make an object's mesh anew:
 
 ```json
@@ -577,7 +601,9 @@ lets a model import when a texture it names is missing. The protocol didn't chan
 Bridge 2.7.0 added `mark_seams`, `unwrap_uvs` and `pack_uvs`, whose reports carry the UVs they made
 in a `set_uvs` file. The host asks for 2.7.0 or later for Model Edit.
 
-Bridge 2.11.0 added the `set_visible` edit. The host asks for 2.11.0 or later for Model Edit.
+Bridge 2.12.0 added `bridge_faces`. The host asks for 2.12.0 or later for Model Edit.
+
+Bridge 2.11.0 added the `set_visible` edit.
 
 Bridge 2.10.0 added the `add` step, `objects` on `export` and the `delete_object` edit. The host
 asks for 2.10.0 or later for Model Edit.

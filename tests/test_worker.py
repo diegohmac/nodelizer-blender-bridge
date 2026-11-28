@@ -6,7 +6,18 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+
+try:
+    import bpy
+except ImportError:
+    bpy = None
+WITH_BLENDER = hasattr(bpy, "data")
+if WITH_BLENDER:
+    import bmesh  # noqa: F401
+    import numpy  # noqa: F401
 
 sys.path.insert(0, os.path.dirname(__file__))
 import blender_stubs  # noqa: E402, F401
@@ -26,6 +37,36 @@ def line(message) -> bytes:
 
 def run(*steps, request_id="r1"):
     return line({"id": request_id, "type": "run", "steps": list(steps)})
+
+
+def bridge_file(faces, *, split=None, **overrides):
+    positions = [2, -2, 0]
+    sources = [0, 1, 2, 0]
+    weights = [0.25, 0.5, 0.25, 0]
+    if split is not None:
+        positions += [1, 0, 0]
+        sources += [0, 1, 0, 0]
+        weights += [0.5, 0.5, 0, 0]
+    starts = [0]
+    for face in faces:
+        starts.append(starts[-1] + len(face))
+    header = {"kind": "bridge", "counts": {"vertices": len(positions) // 3, "faces": len(faces)}}
+    if split is not None:
+        header["split"] = split
+    return meshfile.pack(
+        [
+            (name, kind, array.array(code, overrides.get(name, values)))
+            for name, kind, code, values in (
+                ("positions", "f32", "f", positions),
+                ("faceStart", "u32", "I", starts),
+                ("faceVertex", "u32", "I", [v for face in faces for v in face]),
+                ("sourceVertices", "u32", "I", sources),
+                ("sourceWeights", "f32", "f", weights),
+                ("like", "u32", "I", [0] * len(faces)),
+            )
+        ],
+        header,
+    )
 
 
 class RequestTests(unittest.TestCase):
@@ -293,6 +334,32 @@ class RequestTests(unittest.TestCase):
                 wp.check_ops([op])
             self.assertEqual(caught.exception.code, "op_invalid")
 
+    def test_takes_ordered_bridge_faces_as_a_topology_edit(self):
+        file = os.path.join(EDITS, "ops", "b" * 64 + ".bin")
+        op = {"op": "bridge_faces", "object": "a", "count": 2, "data": "b" * 64, "file": file}
+        self.assertEqual(wp.check_ops([op]), [op])
+        self.assertIn("bridge_faces", wp.TOPOLOGY)
+        self.assertNotIn("bridge_faces", wp.UNNUMBERED)
+        for change in ({"count": 0}, {"data": "bad"}, {"component": "faces"}):
+            with self.assertRaises(wp.RequestError) as caught:
+                wp.check_ops([{**op, **change}])
+            self.assertEqual(caught.exception.code, "op_invalid")
+
+    def test_reads_ordered_bridge_data_and_checks_array_lengths(self):
+        split = {"edge": 3, "vertex": 1}
+        count, read_split, raw = meshfile.read_bridge(bridge_file([[1, 4, 3]], split=split))
+        self.assertEqual(count, 1)
+        self.assertEqual(read_split, (3, 1))
+        self.assertEqual(struct.unpack("<3I", raw["faceVertex"]), (1, 4, 3))
+        self.assertEqual(struct.unpack("<8f", raw["sourceWeights"])[-4:], (0.5, 0.5, 0, 0))
+        for data in (
+            bridge_file([[1, 4, 3]], split={"edge": 0, "vertex": 2}),
+            bridge_file([[1, 0, 3]], sourceVertices=[0]),
+            bridge_file([[1, 0, 3]], like=[]),
+        ):
+            with self.assertRaises(ValueError):
+                meshfile.read_bridge(data)
+
     def test_takes_joins_separations_and_remeshes(self):
         file = {"count": 2, "data": "b" * 64, "file": os.path.join(EDITS, "ops", "b" * 64 + ".bin")}
         seed = "0123456789ab"
@@ -505,6 +572,110 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(data.endswith(b"\n"))
 
 
+@unittest.skipUnless(WITH_BLENDER, "requires Blender")
+class BridgeFacesTests(unittest.TestCase):
+    def setUp(self):
+        from addon import topology
+
+        self.topology = topology
+        self.mesh = bpy.data.meshes.new("Bridge")
+        self.obj = bpy.data.objects.new("Bridge", self.mesh)
+        self.addCleanup(bpy.data.meshes.remove, self.mesh)
+        self.addCleanup(bpy.data.objects.remove, self.obj)
+        self.mesh.from_pydata([(0, 0, 0), (2, 0, 0), (0, 2, 0)], [], [(0, 1, 2)])
+        self.mesh.update()
+        for name in ("First", "Second"):
+            material = bpy.data.materials.new(name)
+            self.addCleanup(bpy.data.materials.remove, material)
+            self.mesh.materials.append(material)
+        face = self.mesh.polygons[0]
+        face.material_index = 1
+        face.use_smooth = True
+        uvs = self.mesh.uv_layers.new().uv
+        for i, uv in enumerate(((0, 0), (1, 0), (0, 1))):
+            uvs[i].vector = uv
+        group = self.obj.vertex_groups.new(name="Group")
+        group.add([0], 1, "REPLACE")
+        group.add([1], 0.5, "REPLACE")
+        self.obj.shape_key_add(name="Basis")
+        raised = self.obj.shape_key_add(name="Raised")
+        for i, value in enumerate((1, 3, 5)):
+            raised.data[i].co.z = value
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = Path(directory.name) / "bridge.bin"
+
+    def build(self, data, count):
+        self.file.write_bytes(data)
+        op = dict(op="bridge_faces", object="a", count=count, data=meshfile.digest(data), file=self.file)
+        ready = self.topology.check(op, self.mesh, [self.obj], self.topology.Topology(self.mesh))
+        return self.topology.apply(self.mesh, op, ready)
+
+    def check_face(self, index, expected, material=1, smooth=True):
+        face = self.mesh.polygons[index]
+        actual = list(face.vertices)
+        i = actual.index(expected[0])
+        self.assertEqual(actual[i:] + actual[:i], expected)
+        self.assertEqual(face.material_index, material)
+        self.assertEqual(face.use_smooth, smooth)
+        for loop in face.loop_indices:
+            self.assertEqual(tuple(self.mesh.uv_layers.active.uv[loop].vector), (0, 0))
+
+    def test_builds_ordered_faces_and_blends_new_vertices(self):
+        faces = [[1, 0, 3], [2, 1, 3]]
+        report = self.build(bridge_file(faces, like=[0, 0xffffffff]), 2)
+        self.assertEqual(report["loops"], 2)
+        self.assertEqual(report["added"], {"vertices": 1, "edges": 3, "faces": 2})
+        self.assertEqual(report["select"], {"component": "faces", "indices": [1, 2]})
+        self.check_face(1, faces[0])
+        self.check_face(2, faces[1], material=0, smooth=False)
+        self.assertEqual(tuple(self.mesh.vertices[3].co), (2, -2, 0))
+        self.assertAlmostEqual(self.obj.vertex_groups[0].weight(3), 0.5)
+        self.assertEqual(tuple(self.mesh.shape_keys.key_blocks["Raised"].data[3].co), (2, -2, 3))
+        for edge in self.mesh.edges:
+            self.assertFalse(edge.use_seam or edge.use_edge_sharp)
+
+    def test_splits_the_requested_edge_and_preserves_its_data(self):
+        edge = next(e for e in self.mesh.edges if set(e.vertices) == {0, 1})
+        edge.use_seam = edge.use_edge_sharp = True
+        faces = [[1, 4, 3], [4, 0, 3]]
+        self.build(bridge_file(faces, split={"edge": edge.index, "vertex": 1}), 2)
+        for i, face in enumerate(faces, 1):
+            self.check_face(i, face)
+        self.assertEqual(tuple(self.mesh.vertices[4].co), (1, 0, 0))
+        self.assertAlmostEqual(self.obj.vertex_groups[0].weight(4), 0.75)
+        self.assertEqual(tuple(self.mesh.shape_keys.key_blocks["Raised"].data[4].co), (1, 0, 2))
+        corner = next(l for l in self.mesh.polygons[0].loop_indices if self.mesh.loops[l].vertex_index == 4)
+        self.assertEqual(tuple(self.mesh.uv_layers.active.uv[corner].vector), (0.5, 0))
+        for edge in self.mesh.edges:
+            marked = set(edge.vertices) in ({0, 4}, {1, 4})
+            self.assertEqual(edge.use_seam, marked)
+            self.assertEqual(edge.use_edge_sharp, marked)
+
+    def test_refuses_invalid_data_and_discards_a_partly_built_bridge(self):
+        for data, count, code in (
+            (bridge_file([[1, 0, 5]]), 1, "op_invalid"),
+            (bridge_file([[1, 1, 3]]), 1, "op_invalid"),
+            (bridge_file([[1, 0, 3]]), 2, "op_invalid"),
+            (bridge_file([[1, 0, 3]], split={"edge": 8, "vertex": 1}), 1, "op_invalid"),
+            (bridge_file([[1, 0, 3], [0, 1, 2]]), 2, "op_failed"),
+        ):
+            with self.assertRaises(wp.RequestError) as caught:
+                self.build(data, count)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(len(self.mesh.vertices), 3)
+            self.assertEqual(len(self.mesh.edges), 3)
+            self.assertEqual([tuple(f.vertices) for f in self.mesh.polygons], [(0, 1, 2)])
+            self.assertEqual(len(self.mesh.shape_keys.key_blocks["Raised"].data), 3)
+
+    def test_refuses_a_mesh_with_a_modifier_that_uses_vertex_indices(self):
+        self.obj.modifiers.new("Hook", "HOOK")
+        with self.assertRaises(wp.RequestError) as caught:
+            self.build(bridge_file([[1, 0, 3]]), 1)
+        self.assertEqual(caught.exception.code, "op_unsupported")
+        self.assertEqual(str(caught.exception), "Hook")
+
+
 class MeshFileTests(unittest.TestCase):
     def test_packs_aligned_arrays_with_a_header(self):
         positions = array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0])
@@ -649,10 +820,6 @@ class MeshFileTests(unittest.TestCase):
             meshfile.pack([("x", "f64", array.array("d", [1.0]))])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _Matrix:
     """A stand-in for mathutils.Matrix: only its determinant matters here."""
 
@@ -721,3 +888,12 @@ class AssembleTests(unittest.TestCase):
         calls = self.joined(1.0)
         self.assertIn(("transform", 1.0), calls)
         self.assertNotIn(("flip",), calls)
+
+
+if __name__ == "__main__":
+    if WITH_BLENDER:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeFacesTests)
+        if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+            raise RuntimeError("Bridge tests failed")
+    else:
+        unittest.main()
