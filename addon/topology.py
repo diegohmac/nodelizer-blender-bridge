@@ -43,8 +43,8 @@ MAX_REPORTED = 2_000_000
 EDGE_END = 1e-6
 
 
-def _get(collection, attribute: str, count: int, width: int = 1) -> np.ndarray:
-    data = np.empty(count * width, dtype=np.int32)
+def _get(collection, attribute: str, count: int, width: int = 1, dtype="int32") -> np.ndarray:
+    data = np.empty(count * width, dtype=dtype)
     if count:
         collection.foreach_get(attribute, data)
     return data
@@ -191,12 +191,14 @@ def _components(op: dict, count: int) -> np.ndarray:
         component, total, raw = meshfile.read_components(_component_data(op))
     except ValueError as error:
         raise RequestError(str(error), "op_invalid") from error
+    except (AttributeError, TypeError) as error:
+        raise RequestError("not a file of components", "op_invalid") from error
     if component != op["component"] or total != op["count"]:
         _fail("the component file doesn't match the edit")
     indices = np.frombuffer(raw, dtype="<u4").astype(np.int64)
     if np.any(np.diff(indices) <= 0):
         _fail("component indices must go up, each once")
-    if indices[-1] >= count:
+    if not len(indices) or indices[-1] >= count:
         _fail("a component index is past the mesh")
     return indices
 
@@ -236,6 +238,74 @@ def _check_bridge_faces(op: dict, topology: Topology):
     return positions, faces, sources, weights, like, split
 
 
+def _check_extrude(op: dict, topology: Topology):
+    data = _component_data(op)
+    try:
+        mode, raw = meshfile.read_extrude(data)
+    except (TypeError, ValueError) as error:
+        raise RequestError("not a file of an extrude", "op_invalid") from error
+    lists = []
+    for name in ("faces", "edges", "vertices"):
+        indices = np.frombuffer(raw[name], dtype="<u4").astype(np.int64)
+        if len(indices) and (indices[-1] >= getattr(topology, name) or np.any(np.diff(indices) <= 0)):
+            _fail(f"{name} must exist and be listed once, in order")
+        lists.append(indices)
+    faces, edges, vertices = lists
+    if not len(vertices):
+        _fail("an extrude takes at least one vertex")
+    if (mode in ("region", "faces")) != bool(len(faces)):
+        _fail("only a region or each face takes faces, and both need faces")
+    if (mode == "edges" and not len(edges)) or (mode == "vertices" and len(edges)):
+        _fail("edges alone need edges and vertices alone take no edges")
+    if (len(faces) or len(edges) or len(vertices)) != op["count"]:
+        _fail("the component file doesn't match the edit")
+    offsets = np.frombuffer(raw["offsets"], dtype="<f4").reshape(-1, 3)
+    if not np.all(np.isfinite(offsets)):
+        _fail("offsets must be numbers")
+    listed_vertices = set(vertices)
+    listed_edges = set(edges)
+    if not listed_vertices.issuperset(topology.edge_verts[edges].flat):
+        _fail("an extrude must list both vertices of each edge")
+    for face in faces:
+        corners, sides = topology.corners(face)
+        if not listed_vertices.issuperset(corners) or not listed_edges.issuperset(sides):
+            _fail("an extrude must list all the edges and vertices of each face")
+    return mode, faces.tolist(), edges.tolist(), vertices.tolist(), offsets
+
+
+def check_face_hide(op: dict, mesh) -> np.ndarray:
+    return _components({**op, "component": "faces"}, len(mesh.polygons))
+
+
+def _flush_face_hide(mesh, faces):
+    """An edge or vertex is hidden only when every face using it is hidden."""
+    loops = len(mesh.loops)
+    shown = np.repeat(~faces, _get(mesh.polygons, "loop_total", len(faces)))
+    for collection, attribute in ((mesh.vertices, "vertex_index"), (mesh.edges, "edge_index")):
+        indices = _get(mesh.loops, attribute, loops)
+        hidden = np.zeros(len(collection), dtype=bool)
+        hidden[indices] = True
+        hidden[indices[shown]] = False
+        _write_hide(collection, hidden)
+
+
+def _write_hide(collection, hidden):
+    if len(hidden):
+        collection.foreach_set("hide", hidden)
+        if np.any(hidden):
+            selected = _get(collection, "select", len(hidden), dtype=bool)
+            collection.foreach_set("select", selected & ~hidden)
+
+
+def set_face_hide(mesh, indices, hidden):
+    """Edit the flags on the mesh directly so its component numbers stay fixed."""
+    faces = _get(mesh.polygons, "hide", len(mesh.polygons), dtype=bool)
+    faces[indices] = hidden
+    _write_hide(mesh.polygons, faces)
+    _flush_face_hide(mesh, faces)
+    mesh.update()
+
+
 def blocker(objects) -> str | None:
     """Why the topology of a mesh used by these objects can't change, if it can't."""
     for obj in objects:
@@ -257,9 +327,10 @@ def check(op: dict, mesh, users, topology: Topology):
         return _ring(topology, op["edges"])
     if kind == "knife":
         return _knife(topology, op)
-    if kind == "bridge_faces":
+    if kind in ("bridge_faces", "extrude"):
         basis = mesh.shape_keys.reference_key.name if mesh.shape_keys else None
-        return (*_check_bridge_faces(op, topology), basis)
+        ready = _check_bridge_faces(op, topology) if kind == "bridge_faces" else _check_extrude(op, topology)
+        return (*ready, basis)
     count = {
         "vertices": topology.vertices,
         "edges": topology.edges,
@@ -635,6 +706,80 @@ def _bridge_faces(bm, op, prepared):
     return {"component": "faces", "items": made, "loops": 2}
 
 
+def _extrude(bm, op, prepared):
+    mode, face_ids, edge_ids, vertex_ids, offsets, basis_name = prepared
+    shapes = bm.verts.layers.shape
+    basis = shapes.get(basis_name) if basis_name is not None else None
+    shape_layers = shapes.values()
+
+    def move(vertex, offset):
+        delta = Vector(offset)
+        vertex.co = (vertex[basis] if basis is not None else vertex.co) + delta
+        for shape in shape_layers:
+            vertex[shape] += delta
+
+    # BMesh copies the slot along with the element's other data. Its position may be shared by
+    # several sources, so it can't tell us which one supplied the offset.
+    sequence = bm.faces if mode == "faces" else bm.verts
+    layers = sequence.layers.int
+    origin = layers.new("extrude source")
+    sequence.ensure_lookup_table()
+    for slot, index in enumerate(face_ids if mode == "faces" else vertex_ids, start=1):
+        sequence[index][origin] = slot
+    hidden = {face for face in bm.faces if face.hide}
+
+    if mode == "faces":
+        faces = [bm.faces[i] for i in face_ids]
+        result = bmesh.ops.extrude_discrete_faces(bm, faces=faces)["faces"]
+        for face in result:
+            offset = offsets[face[origin] - 1]
+            for vertex in face.verts:
+                move(vertex, offset)
+        selected = {"component": "faces", "items": result}
+    else:
+        vertices = [bm.verts[i] for i in vertex_ids]
+        edges = [bm.edges[i] for i in edge_ids]
+        if mode == "region":
+            faces = [bm.faces[i] for i in face_ids]
+            # With the region's edges in its input, Blender removes interior originals where it
+            # joins the sides to the rest of the surface. Standalone edges and vertices come too.
+            result = bmesh.ops.extrude_face_region(bm, geom=[*faces, *edges, *vertices])["geom"]
+            made = [item for item in result if isinstance(item, bmesh.types.BMVert)]
+            selected = {"component": "faces", "items": _faces_of(result)}
+        elif mode == "edges":
+            ends = {vertex for edge in edges for vertex in edge.verts}
+            alone = [vertex for vertex in vertices if vertex not in ends]
+            result = bmesh.ops.extrude_edge_only(bm, edges=edges)["geom"]
+            made = [item for item in result if isinstance(item, bmesh.types.BMVert)]
+            if alone:
+                made.extend(bmesh.ops.extrude_vert_indiv(bm, verts=alone)["verts"])
+            selected = {
+                "component": "edges",
+                "items": [item for item in result if isinstance(item, bmesh.types.BMEdge)],
+            }
+        else:
+            made = bmesh.ops.extrude_vert_indiv(bm, verts=vertices)["verts"]
+            selected = {"component": "vertices", "items": made}
+        slots = {vertex[origin] for vertex in made}
+        if len(made) != len(vertices) or len(slots) != len(vertices) or 0 in slots:
+            raise RequestError("each new vertex needs its own offset", "op_failed")
+        for vertex in made:
+            move(vertex, offsets[vertex[origin] - 1])
+    if hidden:
+        for face in bm.faces:
+            if face.hide and face not in hidden:
+                face.hide = False
+    # Removing the layer invalidates Python handles on its domain but leaves the indices alone.
+    items = selected["items"]
+    selected_seq = {"vertices": bm.verts, "edges": bm.edges, "faces": bm.faces}[selected["component"]]
+    selected_seq.index_update()
+    indices = [item.index for item in items]
+    layers.remove(origin)
+    selected_seq.ensure_lookup_table()
+    selected["items"] = [selected_seq[index] for index in indices]
+    return selected
+
+
 def _make_face(bm, op, indices):
     """Blender's New Edge/Face from Vertices: an edge between two vertices, a face from three or
     more, or from edges that outline one. Vertices bring the edges between them along, as selecting
@@ -690,6 +835,7 @@ def _fill(bm, op, indices):
 _MAKE = {
     "bridge": _bridge,
     "bridge_faces": _bridge_faces,
+    "extrude": _extrude,
     "make_face": _make_face,
     "fill": _fill,
     "loop_cut": _loop_cut,
@@ -712,6 +858,7 @@ def apply(mesh, op: dict, prepared) -> dict:
         for seq in (bm.verts, bm.edges, bm.faces):
             seq.ensure_lookup_table()
         before = (len(bm.verts), len(bm.edges), len(bm.faces))
+        had_hidden_faces = mesh.attributes.get(".hide_poly") is not None
         made = _MAKE[op["op"]](bm, op, prepared)
         for seq in (bm.verts, bm.edges, bm.faces):
             seq.index_update()
@@ -736,5 +883,9 @@ def apply(mesh, op: dict, prepared) -> dict:
         bm.to_mesh(mesh)
     finally:
         bm.free()
+    if had_hidden_faces:
+        faces = _get(mesh.polygons, "hide", len(mesh.polygons), dtype=bool)
+        _write_hide(mesh.polygons, faces)
+        _flush_face_hide(mesh, faces)
     mesh.update()
     return report

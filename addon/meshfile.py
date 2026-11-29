@@ -185,6 +185,36 @@ def read_bridge(data: bytes):
     return faces, split, result
 
 
+def read_extrude(data: bytes) -> tuple[str, dict[str, memoryview]]:
+    """The components to extrude and their offsets, as raw little-endian arrays."""
+    header, arrays = read(data)
+    mode, counts = header.get("mode"), header.get("counts")
+    wrong = "not a file of an extrude"
+    if (
+        header.get("kind") != "extrude"
+        or mode not in ("region", "edges", "vertices", "faces")
+        or not isinstance(counts, dict)
+    ):
+        raise ValueError(wrong)
+    result = {}
+    for name in ("faces", "edges", "vertices"):
+        count, entry = counts.get(name), arrays.get(name)
+        if (
+            type(count) is not int
+            or entry is None
+            or entry[0] != "u32"
+            or len(entry[1]) != count * 4
+        ):
+            raise ValueError(wrong)
+        result[name] = entry[1]
+    count = counts["faces" if mode == "faces" else "vertices"]
+    offsets = arrays.get("offsets")
+    if offsets is None or offsets[0] != "f32" or len(offsets[1]) != count * 12:
+        raise ValueError(wrong)
+    result["offsets"] = offsets[1]
+    return mode, result
+
+
 def read_weights(data: bytes) -> tuple[int, memoryview, memoryview, memoryview]:
     """A weight edit's file, as the host writes it: how many weights, and for each its vertex (u32),
     its group by place in the edit's list of names (u16) and its value (f32), as raw little-endian

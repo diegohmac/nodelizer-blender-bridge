@@ -200,6 +200,11 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                 if obj.type == "MESH" and obj.data and obj.data.name_full in anew:
                     raise RequestError("the mesh is made anew earlier in the list", "op_invalid")
                 prepared.append(_vertex_positions(op, obj))
+            elif op["op"] == "hide_faces":
+                mesh = is_mesh(obj)
+                if mesh.name_full in anew or mesh.name_full in reshaped:
+                    raise RequestError("the mesh is made anew earlier in the list", "op_invalid")
+                prepared.append(topology.check_face_hide(op, mesh))
             else:
                 prepared.append(None)
         except RequestError as error:
@@ -321,6 +326,8 @@ def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
             mesh = obj.data
             if op["op"] == "set_vertices":
                 _set_vertices(mesh, *ready)
+            elif op["op"] == "hide_faces":
+                topology.set_face_hide(mesh, ready, op["hidden"])
             elif op["op"] == "set_weights":
                 _set_weights(obj, op, *ready)
             elif op["op"] in UVS:

@@ -373,6 +373,42 @@ at its middle. Blender blends the split vertex's data and keeps the seam and sha
 halves. New faces keep their given winding and have default UVs. The report has `loops: 2` and
 selects the faces it made. An invalid or duplicate face leaves the mesh unchanged.
 
+`extrude` takes a selection and offsets in the object's own space.
+
+```json
+{"op": "extrude", "object": "…", "count": 1, "data": "<sha256>", "file": "…"}
+```
+
+`count` is the number of faces, or edges if there are no faces, or vertices if there are neither.
+The file uses the mesh layout with `kind: "extrude"`, a `mode`, and `counts: { faces, edges,
+vertices }`. The `faces`, `edges` and `vertices` arrays are u32 indices, each in increasing order
+and listed once. A face takes all its edges and vertices along, and an edge takes both its ends.
+The `offsets` array is f32, three finite values per listed vertex, or per listed face in `faces`
+mode.
+
+- `region` extrudes selected face regions with sides on their boundaries. Any other listed edges
+  and vertices extrude along with them. Its report selects the moved faces.
+- `edges` extrudes edges into faces and trails an edge from any listed vertex beyond those edges.
+  Its report selects the far edges.
+- `vertices` trails an edge from each vertex. Its report selects the moved vertices.
+- `faces` extrudes each face independently and offsets all its corners by the same amount.
+  Its report selects the moved faces.
+
+Blender extrudes the mesh in its rest state, carrying weights, UVs, materials and shading with it.
+Each new vertex moves by the same amount in every shape key. Existing faces that remain keep
+their hide flags, and the faces made by extrusion are shown.
+
+`hide_faces` sets or clears the visibility flags of selected faces.
+
+```json
+{"op": "hide_faces", "object": "…", "hidden": true, "count": 2, "data": "<sha256>", "file": "…"}
+```
+
+The file is a components file whose `component` is `faces`. The edit sets or clears those face
+flags without renumbering anything. An edge or vertex is hidden when a face uses it and every face
+using it is hidden. Hidden components are deselected. The snapshot's `faceHide` array records the
+result.
+
 Three change which objects the scene has, or make an object's mesh anew:
 
 ```json
@@ -577,6 +613,7 @@ data              the arrays, each starting on a multiple of 16 bytes
 | `edges` | u32 | 2 × edges | Each edge's two vertices |
 | `faceLoopStart` | u32 | faces + 1 | Where each face's corners start; the last is the corner count |
 | `faceMaterial` | u16 | faces | Each face's material slot |
+| `faceHide` | u8 | faces | Each face's hide flag. A file without the array has no hidden faces. |
 | `loopVertex`, `loopEdge` | u32 | loops | Each corner's vertex and the edge after it |
 | `loopNormal` | f32 | 3 × loops | Each corner's shading normal |
 | `uv0`, `uv1`, ... | f32 | 2 × loops | Each UV layer, per corner, named in `uvLayers` |
@@ -601,7 +638,10 @@ lets a model import when a texture it names is missing. The protocol didn't chan
 Bridge 2.7.0 added `mark_seams`, `unwrap_uvs` and `pack_uvs`, whose reports carry the UVs they made
 in a `set_uvs` file. The host asks for 2.7.0 or later for Model Edit.
 
-Bridge 2.12.0 added `bridge_faces`. The host asks for 2.12.0 or later for Model Edit.
+Bridge 2.13.0 added `extrude`, `hide_faces` and the `faceHide` mesh array. The host asks for 2.13.0
+or later for Model Edit.
+
+Bridge 2.12.0 added `bridge_faces`.
 
 Bridge 2.11.0 added the `set_visible` edit.
 

@@ -39,6 +39,24 @@ def run(*steps, request_id="r1"):
     return line({"id": request_id, "type": "run", "steps": list(steps)})
 
 
+def extrude_file(mode, *, offsets, vertices=(), edges=(), faces=()):
+    components = {"faces": faces, "edges": edges, "vertices": vertices}
+    return meshfile.pack(
+        [
+            *((name, "u32", array.array("I", values)) for name, values in components.items()),
+            ("offsets", "f32", array.array("f", offsets)),
+        ],
+        {"kind": "extrude", "mode": mode, "counts": {name: len(v) for name, v in components.items()}},
+    )
+
+
+def face_file(*indices):
+    return meshfile.pack(
+        [("indices", "u32", array.array("I", indices))],
+        {"kind": "components", "component": "faces", "counts": {"items": len(indices)}},
+    )
+
+
 def bridge_file(faces, *, split=None, **overrides):
     positions = [2, -2, 0]
     sources = [0, 1, 2, 0]
@@ -343,6 +361,20 @@ class RequestTests(unittest.TestCase):
         for change in ({"count": 0}, {"data": "bad"}, {"component": "faces"}):
             with self.assertRaises(wp.RequestError) as caught:
                 wp.check_ops([{**op, **change}])
+            self.assertEqual(caught.exception.code, "op_invalid")
+
+    def test_takes_extrude_and_hide_faces_as_numbered_edits(self):
+        op = {"object": "a", "count": 2, "data": "b" * 64, "file": os.path.join(EDITS, "ops", "b.bin")}
+        extrude = {**op, "op": "extrude"}
+        hide = {**op, "op": "hide_faces", "hidden": False}
+        self.assertEqual(wp.check_ops([extrude, hide]), [extrude, hide])
+        self.assertIn("extrude", wp.TOPOLOGY)
+        self.assertNotIn("hide_faces", wp.TOPOLOGY)
+        for each in (extrude, hide):
+            self.assertNotIn(each["op"], wp.UNNUMBERED)
+        for bad in ({**extrude, "component": "vertices"}, {**hide, "hidden": 0}, {**hide, "count": 0}):
+            with self.assertRaises(wp.RequestError) as caught:
+                wp.check_ops([bad])
             self.assertEqual(caught.exception.code, "op_invalid")
 
     def test_reads_ordered_bridge_data_and_checks_array_lengths(self):
@@ -676,7 +708,144 @@ class BridgeFacesTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "Hook")
 
 
+@unittest.skipUnless(WITH_BLENDER, "requires Blender")
+class ExtrudeAndHideTests(unittest.TestCase):
+    def setUp(self):
+        from addon import topology
+
+        self.topology = topology
+        self.mesh = bpy.data.meshes.new("Mesh edits")
+        self.obj = bpy.data.objects.new("Mesh edits", self.mesh)
+        self.addCleanup(bpy.data.meshes.remove, self.mesh)
+        self.addCleanup(bpy.data.objects.remove, self.obj)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = Path(directory.name) / "components.bin"
+
+    def op(self, kind, data, count):
+        self.file.write_bytes(data)
+        return dict(op=kind, object="a", count=count, data=meshfile.digest(data), file=self.file)
+
+    def extrude(self, data, count):
+        op = self.op("extrude", data, count)
+        ready = self.topology.check(op, self.mesh, [self.obj], self.topology.Topology(self.mesh))
+        return self.topology.apply(self.mesh, op, ready)
+
+    def hide(self, hidden, *indices):
+        op = self.op("hide_faces", face_file(*indices), len(indices))
+        ready = self.topology.check_face_hide(op, self.mesh)
+        self.topology.set_face_hide(self.mesh, ready, hidden)
+
+    def test_offsets_follow_coincident_sources_in_the_basis_and_other_keys(self):
+        self.mesh.from_pydata([(0, 0, 0), (0, 0, 0)], [], [])
+        self.obj.shape_key_add(name="Basis")
+        raised = self.obj.shape_key_add(name="Raised")
+        raised.value = 1.0
+        raised.data[0].co.z = 2
+        raised.data[1].co.z = 4
+        new = self.extrude(extrude_file("vertices", vertices=[0, 1], offsets=[1, 0, 0, 0, 1, 0]), 2)
+        self.assertEqual(new["select"], {"component": "vertices", "indices": [2, 3]})
+        basis = self.mesh.shape_keys.reference_key.data
+        raised = self.mesh.shape_keys.key_blocks["Raised"].data
+        edges = {frozenset(e.vertices) for e in self.mesh.edges}
+        for source, rest, shape in ((0, (1, 0, 0), (1, 0, 2)), (1, (0, 1, 0), (0, 1, 4))):
+            copy = next(v for v in new["select"]["indices"] if frozenset((source, v)) in edges)
+            self.assertEqual(tuple(self.mesh.vertices[copy].co), rest)
+            self.assertEqual(tuple(basis[copy].co), rest)
+            self.assertEqual(tuple(raised[copy].co), shape)
+        self.assertIsNone(self.mesh.attributes.get("extrude source"))
+
+    def test_extrudes_standalone_components_along_with_a_region(self):
+        self.mesh.from_pydata(
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)],
+            [(3, 4)], [(0, 1, 2)],
+        )
+        report = self.extrude(extrude_file(
+            "region", faces=[0], edges=range(4), vertices=range(6),
+            offsets=[n for vertex in range(6) for n in (0, 0, vertex + 1)],
+        ), 1)
+        self.assertEqual(report["added"], {"vertices": 6, "edges": 10, "faces": 5})
+        self.assertEqual(report["select"]["component"], "faces")
+        cap = self.mesh.polygons[report["select"]["indices"][0]]
+        self.assertEqual({tuple(self.mesh.vertices[v].co) for v in cap.vertices}, {(0, 0, 1), (1, 0, 2), (0, 1, 3)})
+        copy_by_place = {tuple(v.co): v.index for v in self.mesh.vertices}
+        a, b, alone = (copy_by_place[place] for place in ((2, 0, 4), (3, 0, 5), (4, 0, 6)))
+        edges = {frozenset(e.vertices) for e in self.mesh.edges}
+        self.assertIn(frozenset((a, b)), edges)
+        self.assertIn(frozenset((5, alone)), edges)
+
+    def test_edge_extrusion_also_moves_the_individual_vertex_but_selects_the_far_edge(self):
+        self.mesh.from_pydata([(0, 0, 0), (1, 0, 0), (2, 0, 0)], [(0, 1)], [])
+        report = self.extrude(extrude_file(
+            "edges", edges=[0], vertices=[0, 1, 2], offsets=[0, 1, 0, 0, 2, 0, 0, 3, 0],
+        ), 1)
+        self.assertEqual(report["added"], {"vertices": 3, "edges": 4, "faces": 1})
+        self.assertEqual(report["select"]["component"], "edges")
+        far = self.mesh.edges[report["select"]["indices"][0]]
+        self.assertEqual({tuple(self.mesh.vertices[v].co) for v in far.vertices}, {(0, 1, 0), (1, 2, 0)})
+        self.assertIn((2, 3, 0), [tuple(v.co) for v in self.mesh.vertices])
+
+    def test_refuses_invalid_extrude_lists_and_offsets_before_editing(self):
+        self.mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        valid = dict(vertices=[0, 1, 2], offsets=[0, 0, 1] * 3, faces=[0], edges=[0, 1, 2])
+        for change, message in (
+            ({"edges": [0, 0, 1, 2]}, "edges must exist"),
+            ({"vertices": [1, 0, 2]}, "vertices must exist"),
+            ({"faces": [1]}, "faces must exist"),
+            ({"vertices": [0, 1], "offsets": [0, 0, 1] * 2}, "both vertices"),
+            ({"edges": [0, 1]}, "all the edges"),
+            ({"offsets": [0, 0, 1]}, "not a file of an extrude"),
+            ({"offsets": [float("nan"), 0, 1] * 3}, "offsets must be numbers"),
+            ({"faces": []}, "both need faces"),
+        ):
+            with self.assertRaisesRegex(wp.RequestError, message) as caught:
+                self.extrude(extrude_file("region", **{**valid, **change}), 1)
+            self.assertEqual(caught.exception.code, "op_invalid")
+            self.assertEqual(len(self.mesh.vertices), 3)
+            self.assertEqual(len(self.mesh.polygons), 1)
+
+    def test_hides_only_exclusively_used_components_and_clears_hidden_selection(self):
+        self.mesh.from_pydata(
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)],
+            [(4, 5)], [(0, 1, 2), (1, 3, 2)],
+        )
+        collections = (self.mesh.vertices, self.mesh.edges, self.mesh.polygons)
+        for collection in collections:
+            for item in collection:
+                item.select = True
+        self.hide(True, 0)
+        self.assertEqual([v.index for v in self.mesh.vertices if v.hide], [0])
+        self.assertEqual({frozenset(e.vertices) for e in self.mesh.edges if e.hide}, {frozenset((0, 1)), frozenset((0, 2))})
+        self.assertEqual([f.index for f in self.mesh.polygons if f.hide], [0])
+        for collection in collections:
+            self.assertTrue(all(item.select != item.hide for item in collection))
+        # An edge of a hidden face can be extruded by a plan. The new side and its edges are shown.
+        edge = next(e.index for e in self.mesh.edges if set(e.vertices) == {0, 1})
+        self.extrude(extrude_file("edges", edges=[edge], vertices=[0, 1], offsets=[0, 0, 1] * 2), 1)
+        self.assertEqual([f.index for f in self.mesh.polygons if f.hide], [0])
+        self.assertFalse(self.mesh.vertices[0].hide)
+        self.assertFalse(self.mesh.edges[edge].hide)
+        self.hide(False, 0)
+        for collection in collections:
+            self.assertFalse(any(item.hide for item in collection))
+
+
 class MeshFileTests(unittest.TestCase):
+    def test_reads_extrude_arrays_and_the_offset_layout_for_each_face(self):
+        mode, raw = meshfile.read_extrude(extrude_file(
+            "faces", faces=[2, 5], edges=[1, 3], vertices=[1, 2, 3], offsets=[1, 2, 3, 4, 5, 6],
+        ))
+        self.assertEqual(mode, "faces")
+        self.assertEqual(struct.unpack("<2I", raw["faces"]), (2, 5))
+        self.assertEqual(struct.unpack("<6f", raw["offsets"]), (1, 2, 3, 4, 5, 6))
+        for data in (
+            extrude_file("faces", faces=[2, 5], vertices=[1, 2, 3], offsets=[0] * 9),
+            extrude_file("other", vertices=[1], offsets=[0, 0, 1]),
+            face_file(0),
+        ):
+            with self.assertRaisesRegex(ValueError, "not a file of an extrude"):
+                meshfile.read_extrude(data)
+
     def test_packs_aligned_arrays_with_a_header(self):
         positions = array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0])
         loops = array.array("I", [0, 1, 2])
@@ -892,7 +1061,10 @@ class AssembleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if WITH_BLENDER:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeFacesTests)
+        suite = unittest.TestSuite(
+            unittest.defaultTestLoader.loadTestsFromTestCase(case)
+            for case in (BridgeFacesTests, ExtrudeAndHideTests)
+        )
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             raise RuntimeError("Bridge tests failed")
     else:

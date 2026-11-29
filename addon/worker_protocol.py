@@ -57,6 +57,7 @@ TOPOLOGY = (
     "dissolve",
     "bridge",
     "bridge_faces",
+    "extrude",
     "make_face",
     "fill",
 )
@@ -72,7 +73,7 @@ SOLVES = ("unwrap_uvs", "pack_uvs")
 # Edits of UV layers: corners' UVs and pins, new layers, which layer is active or rendered, seams,
 # and the layouts Blender works out.
 UVS = ("set_uvs", "pin_uvs", "add_uv_layer", "set_uv_layer", "mark_seams", *SOLVES)
-OPS = ("set_transform", "set_visible", "set_vertices", *TOPOLOGY, *OBJECTS, *WEIGHTS, *UVS)
+OPS = ("set_transform", "set_visible", "set_vertices", "hide_faces", *TOPOLOGY, *OBJECTS, *WEIGHTS, *UVS)
 # Edits that name no components, so they may follow a change of topology on the same mesh.
 UNNUMBERED = (
     "set_transform",
@@ -433,7 +434,7 @@ def _check_topology(op) -> dict:
         out["faces"] = [_whole(face, 0, MAX_VERTICES, "knife face") for face in faces]
         return out
     needed = {"op", "object", "count", "data", "file"}
-    if kind == "bridge_faces":
+    if kind in ("bridge_faces", "extrude"):
         _fields(op, needed)
         return {**out, **_component_file(op)}
     if kind in ("delete", "dissolve", "make_face"):
@@ -531,6 +532,14 @@ def check_op(op, index: int) -> dict:
             return _check_weights(op)
         if op["op"] in UVS:
             return _check_uvs(op)
+        if op["op"] == "hide_faces":
+            _fields(op, {"op", "object", "hidden", "count", "data", "file"})
+            return {
+                "op": "hide_faces",
+                "object": _object(op),
+                "hidden": _flag(op, "hidden"),
+                **_component_file(op),
+            }
         if op["op"] == "set_visible":
             _fields(op, {"op", "object", "visible"})
             if not isinstance(op.get("object"), str) or not _ID.match(op["object"]):

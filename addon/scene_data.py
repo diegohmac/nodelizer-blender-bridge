@@ -142,6 +142,7 @@ def mesh_file(obj) -> tuple[bytes, dict]:
         ("positions", "f32", positions),
         ("edges", "u32", _get(mesh.edges, "vertices", edges, np.int32, 2).astype(np.uint32)),
         ("faceLoopStart", "u32", starts),
+        ("faceHide", "u8", _get(mesh.polygons, "hide", faces, bool).astype(np.uint8)),
         (
             "faceMaterial",
             "u16",
