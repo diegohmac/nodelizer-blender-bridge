@@ -73,11 +73,23 @@ SOLVES = ("unwrap_uvs", "pack_uvs")
 # Edits of UV layers: corners' UVs and pins, new layers, which layer is active or rendered, seams,
 # and the layouts Blender works out.
 UVS = ("set_uvs", "pin_uvs", "add_uv_layer", "set_uv_layer", "mark_seams", *SOLVES)
-OPS = ("set_transform", "apply_transform", "set_visible", "set_vertices", "hide_faces", *TOPOLOGY, *OBJECTS, *WEIGHTS, *UVS)
+OPS = (
+    "set_transform",
+    "apply_transform",
+    "set_shading",
+    "set_visible",
+    "set_vertices",
+    "hide_faces",
+    *TOPOLOGY,
+    *OBJECTS,
+    *WEIGHTS,
+    *UVS,
+)
 # Edits that name no components, so they may follow a change of topology on the same mesh.
 UNNUMBERED = (
     "set_transform",
     "apply_transform",
+    "set_shading",
     "set_visible",
     "add_vertex_group",
     "lock_vertex_groups",
@@ -520,6 +532,23 @@ def _check_objects(op) -> dict:
     return out
 
 
+def _check_shading(op) -> dict:
+    """Smooth by angle, the angle in degrees from 0 to 180, or flat, which takes no angle."""
+    out = {"op": "set_shading", "object": _object(op)}
+    if op.get("smooth") is False:
+        _fields(op, {"op", "object", "smooth"})
+        return {**out, "smooth": False}
+    _fields(op, {"op", "object", "smooth", "angle"})
+    out["smooth"] = _flag(op, "smooth")
+    angle = op["angle"]
+    if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+        raise RequestError("angle needs a number", "op_invalid")
+    if not math.isfinite(angle) or not 0 <= angle <= 180:
+        raise RequestError("angle is 0 to 180 degrees", "op_invalid")
+    out["angle"] = float(angle)
+    return out
+
+
 def check_op(op, index: int) -> dict:
     """One edit, with only the fields it may have."""
     if not isinstance(op, dict) or op.get("op") not in OPS:
@@ -547,6 +576,8 @@ def check_op(op, index: int) -> dict:
             if "uneven" in op:
                 out["uneven"] = _flag(op, "uneven")
             return out
+        if op["op"] == "set_shading":
+            return _check_shading(op)
         if op["op"] == "set_visible":
             _fields(op, {"op", "object", "visible"})
             if not isinstance(op.get("object"), str) or not _ID.match(op["object"]):

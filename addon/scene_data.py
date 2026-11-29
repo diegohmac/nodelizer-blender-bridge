@@ -20,7 +20,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
-from . import meshfile
+from . import meshfile, shading
 
 SCHEMA = 1
 # Each object's id, kept in the .blend so it outlives renames.
@@ -297,13 +297,17 @@ class Snapshots:
     def __init__(self):
         # Mesh name -> (sha256, what the snapshot says about it), while the scene stays loaded.
         self.meshes: dict[str, tuple[str, dict]] = {}
+        # Mesh name -> "smooth", "flat" or "mixed".
+        self.shading: dict[str, str] = {}
 
     def forget(self, names=None):
         if names is None:
             self.meshes.clear()
+            self.shading.clear()
         else:
             for name in names:
                 self.meshes.pop(name, None)
+                self.shading.pop(name, None)
 
     def _mesh(self, obj, folder: str) -> tuple[str, dict]:
         name = obj.data.name_full
@@ -318,6 +322,13 @@ class Snapshots:
             _write(target, data)
         self.meshes[name] = (digest, info)
         return digest, info
+
+    def _shading(self, mesh) -> str:
+        """Whether the mesh is shaded smooth, flat or mixed, kept like its file."""
+        name = mesh.name_full
+        if name not in self.shading:
+            self.shading[name] = shading.summary(mesh)
+        return self.shading[name]
 
     def write(self, folder: str, name: str, appearance) -> dict:
         ensure_ids()
@@ -353,6 +364,8 @@ class Snapshots:
                 digest, info = self._mesh(obj, folder)
                 entry["mesh"] = digest
                 meshes[digest] = info
+                entry["shading"] = self._shading(obj.data)
+                entry["smoothAngle"] = shading.angle(obj.data)
                 entry["materials"] = [
                     slot.material.name if slot.material else None for slot in obj.material_slots
                 ]

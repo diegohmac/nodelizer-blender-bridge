@@ -408,6 +408,31 @@ class RequestTests(unittest.TestCase):
                 wp.check_op(bad, 2)
             self.assertEqual((caught.exception.code, caught.exception.index), ("op_invalid", 2))
 
+    def test_takes_smooth_by_angle_and_flat_shading(self):
+        smooth = {"op": "set_shading", "object": "a", "smooth": True, "angle": 30}
+        flat = {"op": "set_shading", "object": "a", "smooth": False}
+        self.assertEqual(
+            wp.check_ops([smooth, flat, {**smooth, "angle": 0}, {**smooth, "angle": 180}]),
+            [{**smooth, "angle": 30.0}, flat, {**smooth, "angle": 0.0}, {**smooth, "angle": 180.0}],
+        )
+        self.assertIn("set_shading", wp.UNNUMBERED)
+        self.assertNotIn("set_shading", (*wp.TOPOLOGY, *wp.OBJECTS))
+        for bad in (
+            {"op": "set_shading", "object": "a"},
+            {"op": "set_shading", "object": "a", "smooth": True},
+            {**smooth, "angle": -1},
+            {**smooth, "angle": 180.5},
+            {**smooth, "angle": float("nan")},
+            {**smooth, "angle": True},
+            {**smooth, "angle": "30"},
+            {**smooth, "smooth": 1},
+            {**flat, "angle": 30},
+            {**smooth, "object": "a b"},
+        ):
+            with self.assertRaises(wp.RequestError) as caught:
+                wp.check_op(bad, 3)
+            self.assertEqual((caught.exception.code, caught.exception.index), ("op_invalid", 3))
+
     def test_takes_joins_separations_and_remeshes(self):
         file = {"count": 2, "data": "b" * 64, "file": os.path.join(EDITS, "ops", "b" * 64 + ".bin")}
         seed = "0123456789ab"
@@ -846,6 +871,82 @@ class ExtrudeAndHideTests(unittest.TestCase):
             self.assertFalse(any(item.hide for item in collection))
 
 
+@unittest.skipUnless(WITH_BLENDER, "requires Blender")
+class ShadingTests(unittest.TestCase):
+    def setUp(self):
+        import math
+
+        from addon import shading
+
+        self.shading = shading
+        # A strip of three quads: the first two meet at 20 degrees, the last two at 90.
+        bend = math.radians(20)
+        x1, z1 = 1 + math.cos(bend), math.sin(bend)
+        x2, z2 = x1 - math.sin(bend), z1 + math.cos(bend)
+        points = [(0, 0, 0), (1, 0, 0), (x1, 0, z1), (x2, 0, z2)]
+        vertices = [(x, y, z) for x, _, z in points for y in (0, 1)]
+        faces = [(0, 2, 3, 1), (2, 4, 5, 3), (4, 6, 7, 5)]
+        self.mesh = bpy.data.meshes.new("Shading")
+        self.obj = bpy.data.objects.new("Shading", self.mesh)
+        self.addCleanup(bpy.data.meshes.remove, self.mesh)
+        self.addCleanup(bpy.data.objects.remove, self.obj)
+        self.mesh.from_pydata(vertices, [], faces)
+        self.mesh.update()
+
+    def edge(self, a, b):
+        return next(e for e in self.mesh.edges if set(e.vertices) == {a, b})
+
+    def sharp(self):
+        return {tuple(sorted(e.vertices)) for e in self.mesh.edges if e.use_edge_sharp}
+
+    def test_smooth_by_angle_marks_steep_edges_and_keeps_marked_ones(self):
+        self.edge(0, 1).use_edge_sharp = True
+        self.shading.apply(self.mesh, {"op": "set_shading", "object": "a", "smooth": True, "angle": 30})
+        self.assertTrue(all(face.use_smooth for face in self.mesh.polygons))
+        self.assertEqual(self.sharp(), {(0, 1), (4, 5)})
+        self.assertEqual(self.shading.summary(self.mesh), "smooth")
+        self.assertEqual(self.shading.angle(self.mesh), 30)
+        # A larger angle marks nothing new and clears nothing.
+        self.shading.apply(self.mesh, {"op": "set_shading", "object": "a", "smooth": True, "angle": 180})
+        self.assertEqual(self.sharp(), {(0, 1), (4, 5)})
+        self.assertEqual(self.shading.angle(self.mesh), 180)
+        self.shading.apply(self.mesh, {"op": "set_shading", "object": "a", "smooth": True, "angle": 10})
+        self.assertEqual(self.sharp(), {(0, 1), (2, 3), (4, 5)})
+
+    def test_matches_blenders_smooth_by_angle_keeping_sharp_edges(self):
+        self.edge(0, 1).use_edge_sharp = True
+        twin = self.mesh.copy()
+        self.addCleanup(bpy.data.meshes.remove, twin)
+        other = bpy.data.objects.new("Twin", twin)
+        self.addCleanup(bpy.data.objects.remove, other)
+        bpy.context.scene.collection.objects.link(other)
+        with bpy.context.temp_override(
+            object=other, active_object=other, selected_objects=[other], selected_editable_objects=[other]
+        ):
+            bpy.ops.object.shade_smooth_by_angle(angle=0.4, keep_sharp_edges=True)
+        self.shading.apply(
+            self.mesh, {"op": "set_shading", "object": "a", "smooth": True, "angle": 0.4 * 180 / 3.141592653589793}
+        )
+        self.assertEqual(self.sharp(), {tuple(sorted(e.vertices)) for e in twin.edges if e.use_edge_sharp})
+        self.assertEqual([f.use_smooth for f in self.mesh.polygons], [f.use_smooth for f in twin.polygons])
+
+    def test_flat_sets_every_face_flat_and_leaves_marks_and_the_angle(self):
+        self.shading.apply(self.mesh, {"op": "set_shading", "object": "a", "smooth": True, "angle": 30})
+        self.mesh.polygons[0].use_smooth = False
+        self.assertEqual(self.shading.summary(self.mesh), "mixed")
+        self.shading.apply(self.mesh, {"op": "set_shading", "object": "a", "smooth": False})
+        self.assertFalse(any(face.use_smooth for face in self.mesh.polygons))
+        self.assertEqual(self.sharp(), {(4, 5)})
+        self.assertEqual(self.shading.summary(self.mesh), "flat")
+        self.assertEqual(self.shading.angle(self.mesh), 30)
+
+    def test_reads_no_angle_when_none_was_kept_or_it_is_out_of_range(self):
+        self.assertIsNone(self.shading.angle(self.mesh))
+        for bad in (True, "30", 200, -1):
+            self.mesh[self.shading.ANGLE_PROP] = bad
+            self.assertIsNone(self.shading.angle(self.mesh))
+
+
 class MeshFileTests(unittest.TestCase):
     def test_reads_extrude_arrays_and_the_offset_layout_for_each_face(self):
         mode, raw = meshfile.read_extrude(extrude_file(
@@ -1079,7 +1180,7 @@ if __name__ == "__main__":
     if WITH_BLENDER:
         suite = unittest.TestSuite(
             unittest.defaultTestLoader.loadTestsFromTestCase(case)
-            for case in (BridgeFacesTests, ExtrudeAndHideTests)
+            for case in (BridgeFacesTests, ExtrudeAndHideTests, ShadingTests)
         )
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             raise RuntimeError("Bridge tests failed")

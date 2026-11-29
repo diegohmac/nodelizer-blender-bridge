@@ -407,6 +407,21 @@ their hide flags, and the faces made by extrusion are shown.
 
 Objects sharing data are refused with `apply_shared_data`. An evenly scaled armature keeps its animated movement. An unevenly scaled armature is refused with `apply_uneven_rig` unless `uneven: true` is included. The rest pose is preserved in that case, and poses and animations can change. Replay uses the same operation, including `uneven` if supplied.
 
+`set_shading` shades a mesh smooth by angle or flat, as Blender's Shade Smooth by Angle and Shade Flat do.
+
+```json
+{"op": "set_shading", "object": "…", "smooth": true, "angle": 30}
+{"op": "set_shading", "object": "…", "smooth": false}
+```
+
+With `smooth: true`, every face is set smooth and every edge whose faces meet at more than `angle`
+(degrees, 0 to 180) is marked sharp. Edges already marked sharp stay sharp, as with Blender's
+`keep_sharp_edges`, so a larger angle never clears a mark. The angle is kept on the mesh as the
+custom property `nodelizer_smooth_angle`. With `smooth: false`, which takes no angle, every face is
+set flat; sharp marks and the kept angle stay. The edit acts on the mesh, so every object using it
+changes and `changed` lists them all. It names no components, so it may follow a change of topology
+on the same mesh. The mesh gets a new mesh file, since its shading normals change.
+
 `hide_faces` sets or clears the visibility flags of selected faces.
 
 ```json
@@ -582,7 +597,7 @@ column):
     "dimensions": [0.4, 0.4, 1.7], "visible": true,
     "modifiers": [{"name": "Armature", "type": "ARMATURE", "object": "1b8208f6608e"}],
     "mesh": "<sha256>", "materials": ["Skin"], "vertexGroups": ["Hips", "Spine", "Head"],
-    "lockedVertexGroups": ["Hips"]
+    "lockedVertexGroups": ["Hips"], "shading": "smooth", "smoothAngle": 30
   }],
   "meshes": {"<sha256>": {"vertices": 12, "edges": 30, "faces": 20, "loops": 60, "triangles": 20,
              "uvLayers": [], "shapeKeys": [], "bounds": {"min": [...], "max": [...]}, "bytes": 3216}},
@@ -593,7 +608,9 @@ column):
 `rotation` is always a quaternion; `euler` (radians) is added for Euler modes and `delta` when the
 delta transform isn't nothing. A modifier working with another object, like an Armature with its
 armature, names it in `object`. Mesh objects list their vertex groups in order, and which of them
-are locked. Armatures list their `bones`: `name`, `parent`, `head` and `tail` in armature space,
+are locked. `shading` says whether every face of the mesh is smooth (`smooth`), every face flat
+(`flat`, also for a mesh with no faces), or some of each (`mixed`); `smoothAngle` is the angle the
+mesh was last smoothed at by `set_shading`, or null. Armatures list their `bones`: `name`, `parent`, `head` and `tail` in armature space,
 `matrix`, the bone's rest matrix in armature space (Blender's `matrix_local`, roll included), and
 `deform`, whether it deforms meshes.
 `appearance/<sha256>.glb` holds every material the scene's objects use, one triangle each, so
@@ -646,6 +663,8 @@ lets a model import when a texture it names is missing. The protocol didn't chan
 
 Bridge 2.7.0 added `mark_seams`, `unwrap_uvs` and `pack_uvs`, whose reports carry the UVs they made
 in a `set_uvs` file. The host asks for 2.7.0 or later for Model Edit.
+
+Bridge 2.16.0 added `set_shading`, and `shading` and `smoothAngle` for mesh objects in snapshots.
 
 Bridge 2.15.0 added `remove` to `bridge_faces`: the faces named go, with the edges and vertices
 only they used, in the same edit that makes the new ones. A new face may have the vertices a removed

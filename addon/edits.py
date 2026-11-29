@@ -14,7 +14,15 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
-from . import apply_transform, meshfile, objects as scene_objects, scene_data, topology, uvs
+from . import (
+    apply_transform,
+    meshfile,
+    objects as scene_objects,
+    scene_data,
+    shading,
+    topology,
+    uvs,
+)
 from .worker_protocol import (
     MAX_COORDINATE,
     OBJECTS,
@@ -180,6 +188,9 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                 scales[obj] = (1, 1, 1)
                 if op["rotation"]:
                     rotations[obj] = (1, 0, 0, 0)
+                prepared.append(None)
+            elif op["op"] == "set_shading":
+                is_mesh(obj)
                 prepared.append(None)
             elif op["op"] == "set_transform":
                 if "scale" in op:
@@ -348,6 +359,8 @@ def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
             mesh = obj.data
             if op["op"] == "set_vertices":
                 _set_vertices(mesh, *ready)
+            elif op["op"] == "set_shading":
+                shading.apply(mesh, op)
             elif op["op"] == "hide_faces":
                 topology.set_face_hide(mesh, ready, op["hidden"])
             elif op["op"] == "set_weights":
