@@ -246,7 +246,9 @@ def _component_file(op) -> dict:
     """The file an edit over a set of components names: how many, its hash and where it is."""
     count = op["count"]
     whole = isinstance(count, int) and not isinstance(count, bool)
-    if not whole or not 1 <= count <= MAX_VERTICES:
+    # Bridge faces that only weld or join carry no new face.
+    least = 0 if op["op"] == "bridge_faces" else 1
+    if not whole or not least <= count <= MAX_VERTICES:
         raise RequestError("bad component count", "op_invalid")
     if not isinstance(op["data"], str) or not _SHA.match(op["data"]):
         raise RequestError("bad component file hash", "op_invalid")

@@ -155,7 +155,7 @@ def read_bridge(data: bytes):
     if header.get("kind") != "bridge" or not isinstance(counts, dict):
         raise ValueError(wrong)
     vertices, faces = counts.get("vertices"), counts.get("faces")
-    if type(vertices) is not int or vertices < 0 or type(faces) is not int or faces < 1:
+    if type(vertices) is not int or vertices < 0 or type(faces) is not int or faces < 0:
         raise ValueError(wrong)
     split = None
     if "split" in header:
@@ -193,6 +193,15 @@ def read_bridge(data: bytes):
     if area is not None and (type(area) is not int or area < 0 or area * 4 > len(result["remove"])):
         raise ValueError(wrong)
     result["area"] = area
+    # Pairs of existing vertices: `weld` merges the first of each into the second before anything
+    # else, `join` names edges by their ends whose two faces become one at the end.
+    for name in ("weld", "join"):
+        entry = arrays.get(name)
+        if entry is not None and (entry[0] != "u32" or len(entry[1]) % 8):
+            raise ValueError(wrong)
+        result[name] = entry[1] if entry is not None else b""
+    if not faces and not result["weld"] and not result["join"]:
+        raise ValueError(wrong)
     return faces, split, result
 
 

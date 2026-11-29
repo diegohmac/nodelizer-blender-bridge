@@ -358,7 +358,9 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(wp.check_ops([op]), [op])
         self.assertIn("bridge_faces", wp.TOPOLOGY)
         self.assertNotIn("bridge_faces", wp.UNNUMBERED)
-        for change in ({"count": 0}, {"data": "bad"}, {"component": "faces"}):
+        # One that only welds or joins makes no new face.
+        self.assertEqual(wp.check_ops([{**op, "count": 0}]), [{**op, "count": 0}])
+        for change in ({"count": -1}, {"data": "bad"}, {"component": "faces"}):
             with self.assertRaises(wp.RequestError) as caught:
                 wp.check_ops([{**op, **change}])
             self.assertEqual(caught.exception.code, "op_invalid")

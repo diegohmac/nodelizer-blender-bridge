@@ -367,6 +367,8 @@ fails with `op_failed`.
 | `sourceWeights` | f32 | 4 × vertices | How much each source contributes, summing to 1 |
 | `like` | u32 | faces | An existing face to copy material and shading from, or `0xffffffff` |
 | `remove` | u32 | Any, optional | Existing faces the new ones take the place of |
+| `weld` | u32 | 2 × pairs, optional | Pairs of existing vertices: the first merges into the second before anything else |
+| `join` | u32 | 2 × pairs, optional | Edges by their two ends: each goes and its two faces become one, last of all |
 
 Source weights blend vertex group weights and shape key offsets from the basis. An optional
 `split: { edge, vertex }` in the header makes the given new vertex by splitting an existing edge
@@ -663,6 +665,9 @@ lets a model import when a texture it names is missing. The protocol didn't chan
 
 Bridge 2.7.0 added `mark_seams`, `unwrap_uvs` and `pack_uvs`, whose reports carry the UVs they made
 in a `set_uvs` file. The host asks for 2.7.0 or later for Model Edit.
+
+Bridge 2.17.0 added `weld` and `join` to `bridge_faces`, and lets it carry no new faces when it has
+either. A vertex merged away isn't named anywhere else in the file. Joined faces keep their UVs.
 
 Bridge 2.16.0 added `set_shading`, and `shading` and `smoothAngle` for mesh objects in snapshots.
 

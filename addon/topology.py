@@ -243,7 +243,22 @@ def _check_bridge_faces(op: dict, topology: Topology):
     if len(np.unique(remove)) != len(remove):
         _fail("the component file doesn't match the edit")
     area = len(remove) if raw["area"] is None else raw["area"]
-    return positions, faces, sources, weights, like, split, (remove.tolist(), area)
+    weld = np.frombuffer(raw["weld"], dtype="<u4").reshape(-1, 2)
+    join = np.frombuffer(raw["join"], dtype="<u4").reshape(-1, 2)
+    if np.any(weld >= topology.vertices) or np.any(join >= topology.vertices):
+        _fail("a component index is past the mesh")
+    if (
+        np.any(weld[:, 0] == weld[:, 1])
+        or len(np.unique(weld[:, 0])) != len(weld)
+        or np.any(np.isin(weld[:, 1], weld[:, 0]))
+        or np.any(join[:, 0] == join[:, 1])
+        # A vertex merged away is gone: nothing after the weld may name it.
+        or np.any(np.isin(join, weld[:, 0]))
+        or np.any(np.isin(corners[corners < topology.vertices], weld[:, 0]))
+        or np.any(np.isin(sources[weights > 0], weld[:, 0]))
+    ):
+        _fail("the component file doesn't match the edit")
+    return positions, faces, sources, weights, like, split, (remove.tolist(), area, weld.tolist(), join.tolist())
 
 
 def _check_extrude(op: dict, topology: Topology):
@@ -657,14 +672,18 @@ def _bridge(bm, op, indices):
 
 
 def _bridge_faces(bm, op, prepared):
-    positions, faces, sources, weights, like, split, (remove, area), basis_name = prepared
+    positions, faces, sources, weights, like, split, (remove, area, weld, join), basis_name = prepared
     vertices = list(bm.verts)
     references = list(bm.faces)
     # The faces the new ones replace go first, leaving their edges and vertices, so a new face can
     # have the vertices an old one had and new vertices can still take after old ones. What the new
     # faces don't use of them goes at the end.
     looks = [(face.material_index, face.smooth) for face in references]
-    replaced = [references[index] for index in remove]
+    if weld:
+        # Doubled vertices become one first, so what follows finds one surface. The host names
+        # only the vertices that stay from here on.
+        _weld(bm, {vertices[drop]: vertices[keep] for drop, keep in weld})
+    replaced = [references[index] for index in remove if references[index].is_valid]
     old_edges = list({edge for face in replaced for edge in face.edges})
     old_verts = list({vert for face in replaced for vert in face.verts})
     # An edge that only faces of the rebuilt area met was inside it: its marks go with them. One
@@ -744,6 +763,13 @@ def _bridge_faces(bm, op, prepared):
     loose_verts = [vert for vert in old_verts if vert.is_valid and not vert.link_edges]
     if loose_verts:
         bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+    if join:
+        # Each named edge goes and its two faces become one, keeping their UVs and other data.
+        between = [bm.edges.get((vertices[a], vertices[b])) for a, b in join]
+        between = [edge for edge in dict.fromkeys(between) if edge is not None and len(edge.link_faces) == 2]
+        if between:
+            joined = bmesh.ops.dissolve_edges(bm, edges=between, use_verts=False, use_face_split=False)
+            made.extend(joined.get("region", []))
     return {"component": "faces", "items": made, "loops": 2}
 
 
