@@ -57,7 +57,7 @@ def face_file(*indices):
     )
 
 
-def bridge_file(faces, *, split=None, **overrides):
+def bridge_file(faces, *, split=None, remove=(), **overrides):
     positions = [2, -2, 0]
     sources = [0, 1, 2, 0]
     weights = [0.25, 0.5, 0.25, 0]
@@ -68,7 +68,8 @@ def bridge_file(faces, *, split=None, **overrides):
     starts = [0]
     for face in faces:
         starts.append(starts[-1] + len(face))
-    header = {"kind": "bridge", "counts": {"vertices": len(positions) // 3, "faces": len(faces)}}
+    vertices = len(overrides.get("positions", positions)) // 3
+    header = {"kind": "bridge", "counts": {"vertices": vertices, "faces": len(faces)}}
     if split is not None:
         header["split"] = split
     return meshfile.pack(
@@ -81,6 +82,7 @@ def bridge_file(faces, *, split=None, **overrides):
                 ("sourceVertices", "u32", "I", sources),
                 ("sourceWeights", "f32", "f", weights),
                 ("like", "u32", "I", [0] * len(faces)),
+                ("remove", "u32", "I", remove),
             )
         ],
         header,
@@ -726,6 +728,32 @@ class BridgeFacesTests(unittest.TestCase):
             marked = set(edge.vertices) in ({0, 4}, {1, 4})
             self.assertEqual(edge.use_seam, marked)
             self.assertEqual(edge.use_edge_sharp, marked)
+
+    def test_keeps_junction_marks_when_two_or_three_sheets_are_replaced(self):
+        positions = [(0, 0, 0), (2, 0, 0), (0, 2, 0), (0, 0, 2), (0, -2, 0), (2, 2, 0)]
+        sheets = [(0, 1, 2), (1, 0, 3), (0, 1, 4), (2, 1, 5)]
+        # Faces 0 and 3 meet at a regular interior edge while faces 0, 1 and 2 share a junction.
+        for replaced in ([0, 1, 3], [0, 1, 2, 3]):
+            with self.subTest(replaced=replaced):
+                mesh = bpy.data.meshes.new("Junction")
+                obj = bpy.data.objects.new("Junction", mesh)
+                self.addCleanup(bpy.data.meshes.remove, mesh)
+                self.addCleanup(bpy.data.objects.remove, obj)
+                self.mesh, self.obj = mesh, obj
+                mesh.from_pydata(positions, [], sheets)
+                mesh.update()
+                for edge in mesh.edges:
+                    if set(edge.vertices) in ({0, 1}, {1, 2}):
+                        edge.use_seam = edge.use_edge_sharp = True
+                faces = [sheets[i] for i in replaced]
+                self.build(bridge_file(
+                    faces, remove=replaced, positions=[], sourceVertices=[], sourceWeights=[],
+                    like=[0xffffffff] * len(faces),
+                ), len(faces))
+                for ends, expected in (({0, 1}, True), ({1, 2}, False)):
+                    edge = next(e for e in mesh.edges if set(e.vertices) == ends)
+                    self.assertEqual(edge.use_seam, expected)
+                    self.assertEqual(edge.use_edge_sharp, expected)
 
     def test_refuses_invalid_data_and_discards_a_partly_built_bridge(self):
         for data, count, code in (

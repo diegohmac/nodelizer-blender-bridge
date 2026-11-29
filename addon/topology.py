@@ -686,10 +686,10 @@ def _bridge_faces(bm, op, prepared):
     replaced = [references[index] for index in remove if references[index].is_valid]
     old_edges = list({edge for face in replaced for edge in face.edges})
     old_verts = list({vert for face in replaced for vert in face.verts})
-    # An edge that only faces of the rebuilt area met was inside it: its marks go with them. One
-    # beside a face that's only cut again is still the area's border and keeps them.
+    # Only an edge between two rebuilt faces is inside the area. An open edge or a junction
+    # remains a border, even if this edit replaces every face that meets it.
     gone = set(replaced[:area])
-    inner = {edge for edge in old_edges if len(edge.link_faces) > 1 and gone.issuperset(edge.link_faces)}
+    inner = {edge for edge in old_edges if len(edge.link_faces) == 2 and gone.issuperset(edge.link_faces)}
     if replaced:
         bmesh.ops.delete(bm, geom=replaced, context="FACES_ONLY")
     deform = bm.verts.layers.deform.active

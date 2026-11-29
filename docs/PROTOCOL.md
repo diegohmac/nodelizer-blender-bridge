@@ -677,6 +677,8 @@ one had, and new vertices may take after vertices that go. `area` in the header 
 removed faces, from the first, are the area rebuilt; the rest are faces beside it cut again. Seam
 and sharp marks go from edges inside the area, stay on its border, and carry over to the pieces
 of an outside edge cut by new vertices that take after only its two ends.
+Since Bridge 2.18.0 an interior edge has exactly two faces, both in the rebuilt area. An edge
+shared by three or more faces stays a border even when the same edit rebuilds all those faces.
 
 Bridge 2.14.0 added apply_transform, and loop cut rings stop at hidden faces.
 
