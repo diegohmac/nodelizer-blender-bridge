@@ -237,7 +237,13 @@ def _check_bridge_faces(op: dict, topology: Topology):
     faces = [corners[a:b].tolist() for a, b in zip(start, start[1:])]
     if any(len(set(face)) != len(face) for face in faces):
         _fail("the component file doesn't match the edit")
-    return positions, faces, sources, weights, like, split
+    remove = np.frombuffer(raw["remove"], dtype="<u4")
+    if np.any(remove >= topology.faces):
+        _fail("a component index is past the mesh")
+    if len(np.unique(remove)) != len(remove):
+        _fail("the component file doesn't match the edit")
+    area = len(remove) if raw["area"] is None else raw["area"]
+    return positions, faces, sources, weights, like, split, (remove.tolist(), area)
 
 
 def _check_extrude(op: dict, topology: Topology):
@@ -651,14 +657,30 @@ def _bridge(bm, op, indices):
 
 
 def _bridge_faces(bm, op, prepared):
-    positions, faces, sources, weights, like, split, basis_name = prepared
+    positions, faces, sources, weights, like, split, (remove, area), basis_name = prepared
     vertices = list(bm.verts)
     references = list(bm.faces)
+    # The faces the new ones replace go first, leaving their edges and vertices, so a new face can
+    # have the vertices an old one had and new vertices can still take after old ones. What the new
+    # faces don't use of them goes at the end.
+    looks = [(face.material_index, face.smooth) for face in references]
+    replaced = [references[index] for index in remove]
+    old_edges = list({edge for face in replaced for edge in face.edges})
+    old_verts = list({vert for face in replaced for vert in face.verts})
+    # An edge that only faces of the rebuilt area met was inside it: its marks go with them. One
+    # beside a face that's only cut again is still the area's border and keeps them.
+    gone = set(replaced[:area])
+    inner = {edge for edge in old_edges if len(edge.link_faces) > 1 and gone.issuperset(edge.link_faces)}
+    if replaced:
+        bmesh.ops.delete(bm, geom=replaced, context="FACES_ONLY")
     deform = bm.verts.layers.deform.active
     shape_layers = bm.verts.layers.shape
     shapes = shape_layers.values()
     basis = shape_layers.get(basis_name) if basis_name is not None else None
     split_edge = bm.edges[split[0]] if split is not None else None
+    # A new vertex that takes after only the two ends of an edge outside the area sits on that
+    # edge and cuts it: the pieces keep its marks, as a loop cut's do.
+    halves = {}
     for i, (position, indices, fractions) in enumerate(zip(positions, sources, weights)):
         if split_edge is not None and i == split[1]:
             seam, smooth = split_edge.seam, split_edge.smooth
@@ -686,25 +708,42 @@ def _bridge_faces(bm, op, prepared):
                     rest = origin[basis] if basis is not None else origin.co
                     at += (origin[shape] - rest) * fraction
                 vertex[shape] = at
+            ends = list({origin for origin, _ in source})
+            if len(ends) == 2:
+                cut = bm.edges.get(ends)
+                if cut is not None and cut not in inner:
+                    halves[vertex] = (cut, set(ends), cut.seam, cut.smooth)
         vertices.append(vertex)
     made = []
     for indices, reference in zip(faces, like):
         corners = [vertices[index] for index in indices]
-        new_edges = [bm.edges.get((a, b)) is None for a, b in zip(corners, corners[1:] + corners[:1])]
+        new_edges = [
+            (edge := bm.edges.get((a, b))) is None or edge in inner
+            for a, b in zip(corners, corners[1:] + corners[:1])
+        ]
         try:
             face = bm.faces.new(corners)
         except ValueError as error:
             raise RequestError("nothing could be made of those", "op_failed") from error
         if reference != -1:
-            beside = references[reference]
-            face.material_index = beside.material_index
-            face.smooth = beside.smooth
+            face.material_index, face.smooth = looks[reference]
         for i, is_new in enumerate(new_edges):
             if is_new:
-                edge = bm.edges.get((corners[i], corners[(i + 1) % len(corners)]))
-                edge.seam = False
-                edge.smooth = True
+                a, b = corners[i], corners[(i + 1) % len(corners)]
+                edge = bm.edges.get((a, b))
+                edge.seam, edge.smooth = False, True
+                for middle, end in ((a, b), (b, a)):
+                    half = halves.get(middle)
+                    other = halves.get(end)
+                    if half is not None and (end in half[1] or (other is not None and other[0] is half[0])):
+                        edge.seam, edge.smooth = half[2], half[3]
         made.append(face)
+    loose_edges = [edge for edge in old_edges if edge.is_valid and not edge.link_faces]
+    if loose_edges:
+        bmesh.ops.delete(bm, geom=loose_edges, context="EDGES")
+    loose_verts = [vert for vert in old_verts if vert.is_valid and not vert.link_edges]
+    if loose_verts:
+        bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
     return {"component": "faces", "items": made, "loops": 2}
 
 

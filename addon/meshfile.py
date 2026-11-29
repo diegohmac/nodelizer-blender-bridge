@@ -182,6 +182,17 @@ def read_bridge(data: bytes):
         if not entry or entry[0] != kind or (count is not None and len(entry[1]) != count * 4):
             raise ValueError(wrong)
         result[name] = entry[1]
+    # Faces of the mesh the new ones take the place of. A file without the array removes none.
+    remove = arrays.get("remove")
+    if remove is not None and remove[0] != "u32":
+        raise ValueError(wrong)
+    result["remove"] = remove[1] if remove is not None else b""
+    # How many of those, from the first, are the area being rebuilt; the rest are faces beside it
+    # that are only cut again. Left out, all of them are.
+    area = header.get("area")
+    if area is not None and (type(area) is not int or area < 0 or area * 4 > len(result["remove"])):
+        raise ValueError(wrong)
+    result["area"] = area
     return faces, split, result
 
 
