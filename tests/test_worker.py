@@ -392,6 +392,22 @@ class RequestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 meshfile.read_bridge(data)
 
+    def test_takes_apply_transform_with_optional_consent(self):
+        scale = {"op": "apply_transform", "object": "a", "rotation": False}
+        rotate = {**scale, "rotation": True, "uneven": True}
+        self.assertEqual(wp.check_ops([scale, rotate]), [scale, rotate])
+        self.assertIn("apply_transform", wp.UNNUMBERED)
+        self.assertNotIn("apply_transform", (*wp.TOPOLOGY, *wp.OBJECTS))
+        for bad in (
+            {"op": "apply_transform", "object": "a"},
+            {**scale, "rotation": 0},
+            {**scale, "uneven": "yes"},
+            {**scale, "location": False},
+        ):
+            with self.assertRaises(wp.RequestError) as caught:
+                wp.check_op(bad, 2)
+            self.assertEqual((caught.exception.code, caught.exception.index), ("op_invalid", 2))
+
     def test_takes_joins_separations_and_remeshes(self):
         file = {"count": 2, "data": "b" * 64, "file": os.path.join(EDITS, "ops", "b" * 64 + ".bin")}
         seed = "0123456789ab"

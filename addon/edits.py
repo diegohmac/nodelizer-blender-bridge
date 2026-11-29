@@ -14,7 +14,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
-from . import meshfile, objects as scene_objects, scene_data, topology, uvs
+from . import apply_transform, meshfile, objects as scene_objects, scene_data, topology, uvs
 from .worker_protocol import (
     MAX_COORDINATE,
     OBJECTS,
@@ -110,6 +110,8 @@ def check(ops: list[dict]) -> tuple[dict, list]:
     # leave them.
     groups: dict = {}
     layers: dict = {}
+    scales = {}
+    rotations = {}
     # Objects a join earlier in the batch took in, and meshes numbered anew by an edit that isn't
     # their last to name components: a join, a remesh or a separation of loose pieces.
     gone: set = set()
@@ -172,6 +174,18 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                 known = mesh.name_full not in anew and mesh.name_full not in reshaped
                 scene_objects.check_remesh(op, obj, known)
                 anew.add(mesh.name_full)
+                prepared.append(None)
+            elif op["op"] == "apply_transform":
+                apply_transform.check(op, obj, scales.get(obj), rotations.get(obj))
+                scales[obj] = (1, 1, 1)
+                if op["rotation"]:
+                    rotations[obj] = (1, 0, 0, 0)
+                prepared.append(None)
+            elif op["op"] == "set_transform":
+                if "scale" in op:
+                    scales[obj] = op["scale"]
+                if "rotation" in op:
+                    rotations[obj] = op["rotation"]
                 prepared.append(None)
             elif op["op"] in UVS:
                 mesh = is_mesh(obj)
@@ -309,6 +323,14 @@ def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
                 *([] if obj is None else [obj]),
                 *(created[each["id"]] for each in report.get("created", [])),
             ]
+        elif op["op"] == "apply_transform":
+            try:
+                touched = apply_transform.bake(op, obj)
+            except RequestError as error:
+                error.index = index
+                raise
+            if touched and obj.type == "MESH" and obj.data.name_full not in meshes:
+                meshes.append(obj.data.name_full)
         elif op["op"] == "set_transform":
             touched = [obj]
             _set_transform(obj, op)

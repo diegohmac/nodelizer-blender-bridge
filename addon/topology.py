@@ -63,6 +63,8 @@ class Topology:
         self.face_total = _get(mesh.polygons, "loop_total", self.faces)
         self.loop_vert = _get(mesh.loops, "vertex_index", loops)
         self.loop_edge = _get(mesh.loops, "edge_index", loops)
+        # Faces hidden in edit mode: a ring stops at them, as Blender's loop cut does.
+        self.face_hide = _get(mesh.polygons, "hide", self.faces, dtype=bool)
         self._edge_faces = None
 
     def corners(self, face: int) -> tuple[np.ndarray, np.ndarray]:
@@ -81,9 +83,9 @@ class Topology:
         return faces[offsets[edge] : offsets[edge + 1]]
 
     def between(self, a: int, b: int) -> int | None:
-        """The quad in which edges `a` and `b` are opposite sides, if there's one."""
+        """The quad in which edges `a` and `b` are opposite sides, if there's one that isn't hidden."""
         for face in self.faces_of_edge(a):
-            if self.face_total[face] != 4:
+            if self.face_total[face] != 4 or self.face_hide[face]:
                 continue
             edges = list(self.corners(face)[1])
             if b in edges and abs(edges.index(a) - edges.index(b)) == 2:
@@ -111,7 +113,7 @@ def _ring(topology: Topology, edges: list[int]) -> tuple[list[int], int | None]:
     closing = None
     if len(edges) >= 2 and all(len(topology.faces_of_edge(e)) == 2 for e in (edges[0], edges[-1])):
         for face in topology.faces_of_edge(edges[-1]):
-            if topology.face_total[face] != 4 or int(face) in faces:
+            if topology.face_total[face] != 4 or int(face) in faces or topology.face_hide[face]:
                 continue
             edge_list = list(topology.corners(face)[1])
             if edges[0] in edge_list and abs(edge_list.index(edges[-1]) - edge_list.index(edges[0])) == 2:

@@ -398,6 +398,14 @@ Blender extrudes the mesh in its rest state, carrying weights, UVs, materials an
 Each new vertex moves by the same amount in every shape key. Existing faces that remain keep
 their hide flags, and the faces made by extrusion are shown.
 
+`apply_transform` bakes scale, and optionally rotation, into a mesh or armature. Location and child world transforms stay in place. It writes changed mesh data without renumbering vertices, edges or faces.
+
+```json
+{"op": "apply_transform", "object": "…", "rotation": false}
+```
+
+Objects sharing data are refused with `apply_shared_data`. An evenly scaled armature keeps its animated movement. An unevenly scaled armature is refused with `apply_uneven_rig` unless `uneven: true` is included. The rest pose is preserved in that case, and poses and animations can change. Replay uses the same operation, including `uneven` if supplied.
+
 `hide_faces` sets or clears the visibility flags of selected faces.
 
 ```json
@@ -637,6 +645,8 @@ lets a model import when a texture it names is missing. The protocol didn't chan
 
 Bridge 2.7.0 added `mark_seams`, `unwrap_uvs` and `pack_uvs`, whose reports carry the UVs they made
 in a `set_uvs` file. The host asks for 2.7.0 or later for Model Edit.
+
+Bridge 2.14.0 added apply_transform, and loop cut rings stop at hidden faces.
 
 Bridge 2.13.0 added `extrude`, `hide_faces` and the `faceHide` mesh array. The host asks for 2.13.0
 or later for Model Edit.

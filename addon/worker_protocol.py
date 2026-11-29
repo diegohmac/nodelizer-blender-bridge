@@ -73,10 +73,11 @@ SOLVES = ("unwrap_uvs", "pack_uvs")
 # Edits of UV layers: corners' UVs and pins, new layers, which layer is active or rendered, seams,
 # and the layouts Blender works out.
 UVS = ("set_uvs", "pin_uvs", "add_uv_layer", "set_uv_layer", "mark_seams", *SOLVES)
-OPS = ("set_transform", "set_visible", "set_vertices", "hide_faces", *TOPOLOGY, *OBJECTS, *WEIGHTS, *UVS)
+OPS = ("set_transform", "apply_transform", "set_visible", "set_vertices", "hide_faces", *TOPOLOGY, *OBJECTS, *WEIGHTS, *UVS)
 # Edits that name no components, so they may follow a change of topology on the same mesh.
 UNNUMBERED = (
     "set_transform",
+    "apply_transform",
     "set_visible",
     "add_vertex_group",
     "lock_vertex_groups",
@@ -540,6 +541,12 @@ def check_op(op, index: int) -> dict:
                 "hidden": _flag(op, "hidden"),
                 **_component_file(op),
             }
+        if op["op"] == "apply_transform":
+            _fields(op, {"op", "object", "rotation"}, {"uneven"})
+            out = {"op": "apply_transform", "object": _object(op), "rotation": _flag(op, "rotation")}
+            if "uneven" in op:
+                out["uneven"] = _flag(op, "uneven")
+            return out
         if op["op"] == "set_visible":
             _fields(op, {"op", "object", "visible"})
             if not isinstance(op.get("object"), str) or not _ID.match(op["object"]):

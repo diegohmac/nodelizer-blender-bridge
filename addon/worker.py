@@ -31,7 +31,7 @@ from .worker_protocol import (
 COMMAND = "nodelizer_worker"
 _MUTATING = ("load", "import", "add", "assemble", "assemble_parts", "apply")
 # Failures that happen before a step changes anything.
-_UNTOUCHED = ("not_loaded", "op_invalid", "op_unsupported")
+_UNTOUCHED = ("not_loaded", "op_invalid", "op_unsupported", "apply_shared_data", "apply_uneven_rig")
 
 
 def send(message: dict):
