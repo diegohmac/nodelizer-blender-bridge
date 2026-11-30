@@ -496,22 +496,6 @@ def _alpha_without_map(chain):
     return False, value
 
 
-def _drop_diffuse_alpha(material, principled):
-    """Blender's FBX importer cuts a material out with its color image's alpha whenever that image
-    has an alpha channel, opaque or not, and its exporter then writes the image as a transparency
-    map, which readers take from another channel. Viewers draw an FBX's color image opaque, so the
-    link goes and the material stays as they drew it."""
-    alpha = principled.inputs["Alpha"]
-    if not alpha.is_linked:
-        return
-    link = alpha.links[0]
-    color = _walk(principled.inputs["Base Color"], "color", False).image
-    # The importer gives the alpha a node of its own, holding the same image loaded again.
-    if _same_image(link.from_node, color) and link.from_socket.name == "Alpha":
-        material.node_tree.links.remove(link)
-        alpha.default_value = 1.0
-
-
 def _unquoted(name: str) -> str:
     return name[1:-1] if len(name) > 2 and name[0] == name[-1] == '"' else name
 
@@ -707,8 +691,6 @@ class Baker:
             if wanted.op == "keep" or channel not in _HOLDS[self.job.format]:
                 continue
             getattr(self, f"_{channel}")(material, principled, wanted)
-        if self.job.format == "fbx":
-            _drop_diffuse_alpha(material, principled)
         if self.job.format == "obj":
             self.kept_factors(material, principled)
         if self.job.repeat == 1:

@@ -213,8 +213,10 @@ The cutout a base color image makes follows the image through whatever glTF's im
 between it and Alpha (its factor, its mask, a vertex color's alpha): a replaced image's alpha takes
 its place, and a hidden image leaves the factor and any vertex alpha. glTF holds no mask without a
 map, so a hidden masked image leaves the material opaque or clear against its cutoff, as Blender's
-importer makes such a material. An OBJ's `mtllib` is read as Blender reads it, and every factor its
-.mtl gives beside a map stays, the kept maps' too.
+importer makes such a material. An FBX keeps the link Blender's importer makes from a color image's
+alpha to Alpha, whether the image's alpha cuts it out or is opaque, and its exporter writes it back
+as a transparency texture of that image. An OBJ's `mtllib` is read as Blender reads it, and every
+factor its .mtl gives beside a map stays, the kept maps' too.
 
 Colors multiply as light. A GLB holds its factors as they are; FBX and OBJ readers take colors as
 sRGB, so their factor is decoded, multiplied and encoded again. An OBJ's `Ke` carries the glow's
@@ -779,6 +781,10 @@ data              the arrays, each starting on a multiple of 16 bytes
 | `groupIndex`, `groupWeight` | u16, f32 | weights | Each weight's vertex group (by the object's list) and value |
 
 ## Versions
+
+Bridge 2.20.1 keeps an FBX's color image alpha as Blender's importer links it when baking maps, so
+a cutout survives a bake; 2.20.0 dropped that link. The host asks for 2.20.1 or later to bake. The
+protocol didn't change.
 
 Bridge 2.20.0 added the bake maps command. The host asks for 2.20.0 or later only for it, so older
 bridges keep working for everything else.
