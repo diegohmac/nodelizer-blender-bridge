@@ -442,6 +442,7 @@ Three change which objects the scene has, or make an object's mesh anew:
 {"op": "separate", "object": "…", "mode": "selection", "seed": "0123456789ab", "component": "faces", "count": 12, "data": "<sha256>", "file": "…"}
 {"op": "separate", "object": "…", "mode": "loose", "seed": "0123456789ab"}
 {"op": "remesh", "object": "…", "voxel_size": 0.02}
+{"op": "rebuild_quads", "object": "…", "mode": "faces", "faces": 20000, "tolerance": 0.01, "sharp": true, "symmetric": false}
 ```
 
 - `join` is Blender's Join: the mesh objects in `objects` (1 to 1,000, each once, never `object`
@@ -461,6 +462,28 @@ Three change which objects the scene has, or make an object's mesh anew:
   ids. The whole mesh (`op_invalid`), a mesh of one piece (`op_invalid`) and more than 1,000 new
   objects (`op_invalid`) are refused. Its report adds `created`: each new object's `id`, `name` and
   `counts`.
+- `rebuild_quads` (since Bridge 2.19.0) creates a separate object and hides the source. `mode` is `shape` or `faces`.
+  Only `faces` takes a positive integer `faces`. Both take `tolerance` (one of 0.005, 0.01, 0.02
+  and 0.05), and the booleans `sharp` and `symmetric`. The edit is last on its source object. The
+  host saves its revision as a full copy. The ready reply advertises this edit in `features`, and
+  a progress message uses `stage: "rebuild"` and the current target `faces`. The report gives the
+  new object in `created` and the source, mode, tolerance, source face count, quad count, miss as
+  a fraction and distance, limit result, wrap flag and attempt timings in `rebuild`.
+  `distance` and `fraction` measure the furthest result sample from the source either before
+  or after projection. The separate `lost` object gives the `p99` and `max` distances from the
+  source to the finished surface, in scene units. `welded` and `discardedPieces` record repairs
+  on the working copy when used. `closedOpenings` and `addedTriangles` count small openings
+  that were filled and triangles added to close them. `openingsLeft` counts small new
+  openings still present after repair. The source outline is excluded.
+  `sharpFallback` is true when the kept result needed a retry without sharp edges. Each attempt
+  records whether it used `sharp`. In Shape mode, `searchEnd` is `fit`, `face_cap` or `time`.
+  When time governs the choice, `budgetSeconds` gives the search budget.
+  `wrapCause` is `pieces`, `edges` or `result` when a wrap is used. For `pieces`, `pieces`
+  gives the number of separate surface pieces in the source. The `wrap` report records the
+  chosen voxel resolution in `cells`, its sampled `miss` in scene units, and elapsed `seconds`.
+  The new object snapshot also carries the result as `rebuiltQuads`. Its mesh file has `rebuildMiss`, an
+  optional f32 array with the maximum sampled miss assigned to each vertex.
+
 - `remesh` is Blender's voxel remesh with voxels of `voxel_size` in the object's own space, keeping
   volume, without adaptivity or fixed poles. The new mesh has no UV layers, materials, vertex groups
   or shape keys and is shaded smooth. A mesh with no faces, or one more than 2,000 voxels long, is

@@ -164,6 +164,10 @@ def mesh_file(obj) -> tuple[bytes, dict]:
         ("edgeSeam", "u8", _get(mesh.edges, "use_seam", edges, bool).astype(np.uint8)),
         ("edgeSharp", "u8", _get(mesh.edges, "use_edge_sharp", edges, bool).astype(np.uint8)),
     ]
+    from .rebuild_quads import MISS_ATTR
+    miss = mesh.attributes.get(MISS_ATTR)
+    if miss and miss.domain == "POINT" and miss.data_type == "FLOAT":
+        arrays.append(("rebuildMiss", "f32", _get(miss.data, "value", vertices, np.float32)))
     layers = []
     for index, layer in enumerate(mesh.uv_layers):
         arrays.append((f"uv{index}", "f32", _get(layer.data, "uv", loops, np.float32, 2)))
@@ -203,6 +207,7 @@ def mesh_file(obj) -> tuple[bytes, dict]:
     shape_keys = [key.name for key in mesh.shape_keys.key_blocks] if mesh.shape_keys else []
     info = {
         **counts,
+        "weighted": any(weights),
         "uvLayers": [layer["name"] for layer in layers],
         "shapeKeys": shape_keys,
         "bounds": bounds,
@@ -369,6 +374,16 @@ class Snapshots:
                 entry["materials"] = [
                     slot.material.name if slot.material else None for slot in obj.material_slots
                 ]
+                from .rebuild_quads import report_of
+                report = report_of(obj)
+                if report is not None:
+                    entry["rebuiltQuads"] = report
+                entry["textured"] = any(
+                    slot.material and slot.material.node_tree and any(
+                        node.type == "TEX_IMAGE" and node.image for node in slot.material.node_tree.nodes
+                    )
+                    for slot in obj.material_slots
+                )
                 entry["vertexGroups"] = [group.name for group in obj.vertex_groups]
                 entry["lockedVertexGroups"] = [
                     group.name for group in obj.vertex_groups if group.lock_weight

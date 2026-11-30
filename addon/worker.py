@@ -160,11 +160,11 @@ class Worker:
         self.key = step["to"]
         return {"key": self.key, "objects": changed}
 
-    def _apply(self, step: dict) -> dict:
+    def _apply(self, step: dict, progress) -> dict:
         if self.key is None or self.key != step["from"]:
             raise Failure("not_loaded", "another scene is loaded")
         try:
-            changed, meshes, reports = edits.apply(step["ops"])
+            changed, meshes, reports = edits.apply(step["ops"], progress)
         except RequestError as error:
             raise Failure(error.code, str(error), error.index) from error
         # Changed meshes make a new mesh file; the others keep theirs.
@@ -216,7 +216,12 @@ class Worker:
                 stage = "load" if kind == "load" else "import"
                 send({"type": "progress", "id": request["id"], "stage": stage})
             try:
-                results.append(getattr(self, f"_{kind}")(step))
+                if kind == "apply":
+                    def progress(faces):
+                        send({"type": "progress", "id": request["id"], "stage": "rebuild", "faces": faces})
+                    results.append(self._apply(step, progress))
+                else:
+                    results.append(getattr(self, f"_{kind}")(step))
                 mutated = mutated or kind in _MUTATING
             except Exception as error:
                 failure = (
@@ -276,6 +281,7 @@ def execute(argv) -> int:
             "protocol": PROTOCOL,
             "bridgeVersion": runtime.bridge_version(),
             "blenderVersion": bpy.app.version_string,
+            "features": ["rebuild_quads"],
         }
     )
     for line in _lines(sys.stdin.buffer):

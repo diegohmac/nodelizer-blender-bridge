@@ -63,7 +63,7 @@ TOPOLOGY = (
 )
 # Edits that change which objects the scene has, or make an object's mesh anew: joining objects into
 # one, separating part of a mesh into objects of its own, and Blender's voxel remesh.
-OBJECTS = ("join", "separate", "remesh", "delete_object")
+OBJECTS = ("join", "separate", "remesh", "rebuild_quads", "delete_object")
 # Edits of vertex groups: weights, new groups and locks.
 WEIGHTS = ("set_weights", "add_vertex_group", "lock_vertex_groups")
 # Edits that work a mesh's UV layout out in Blender: unwrapping and packing. Each writes the UVs it
@@ -97,6 +97,7 @@ UNNUMBERED = (
     "set_uv_layer",
     "join",
     "remesh",
+    "rebuild_quads",
     "delete_object",
 )
 # The most objects one join takes in, and the most a separation makes.
@@ -515,6 +516,23 @@ def _check_objects(op) -> dict:
         if not math.isfinite(size) or not 0 < size <= MAX_COORDINATE:
             raise RequestError("voxel_size is out of range", "op_invalid")
         out["voxel_size"] = float(size)
+        return out
+    if kind == "rebuild_quads":
+        mode = op.get("mode")
+        if mode not in ("shape", "faces"):
+            raise RequestError("a rebuild needs shape or faces mode", "op_invalid")
+        needed = {"op", "object", "mode", "tolerance", "sharp", "symmetric"}
+        _fields(op, needed | ({"faces"} if mode == "faces" else set()))
+        tolerance = op["tolerance"]
+        if type(tolerance) not in (float, int) or tolerance not in (0.005, 0.01, 0.02, 0.05):
+            raise RequestError("bad shape tolerance", "op_invalid")
+        out.update(mode=mode, tolerance=tolerance)
+        for key in ("sharp", "symmetric"):
+            if not isinstance(op[key], bool):
+                raise RequestError(f"{key} needs a boolean", "op_invalid")
+            out[key] = op[key]
+        if mode == "faces":
+            out["faces"] = _whole(op["faces"], 1, 2**53 - 1, "faces")
         return out
     if op.get("mode") not in SEPARATE_MODES:
         raise RequestError("a separation is of a selection or of loose pieces", "op_invalid")

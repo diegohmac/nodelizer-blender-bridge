@@ -18,6 +18,7 @@ from . import (
     apply_transform,
     meshfile,
     objects as scene_objects,
+    rebuild_quads,
     scene_data,
     shading,
     topology,
@@ -145,9 +146,12 @@ def check(ops: list[dict]) -> tuple[dict, list]:
             topologies[mesh.name_full] = topology.Topology(mesh)
         return topologies[mesh.name_full]
 
+    rebuilt = set()
     for index, op in enumerate(ops):
         obj = objects.get(op["object"])
         try:
+            if op["object"] in rebuilt or any(each in rebuilt for each in op.get("objects", [])):
+                raise RequestError("a rebuild has to be its object's last edit", "op_invalid")
             if obj is None or op["object"] in gone:
                 raise RequestError("unknown object", "op_invalid")
             if op["op"] in TOPOLOGY:
@@ -175,6 +179,10 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                     raise RequestError("a separation has to be its mesh's last edit", "op_invalid")
                 prepared.append(scene_objects.check_separate(op, obj, read(mesh)))
                 anew.add(mesh.name_full)
+            elif op["op"] == "rebuild_quads":
+                is_mesh(obj)
+                rebuilt.add(op["object"])
+                prepared.append(None)
             elif op["op"] == "remesh":
                 mesh = is_mesh(obj)
                 if last.get(mesh.name_full, -1) > index:
@@ -300,7 +308,7 @@ def _set_weights(obj, op: dict, vertices: np.ndarray, groups: np.ndarray, weight
     obj.data.update()
 
 
-def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
+def apply(ops: list[dict], progress=lambda count: None) -> tuple[list[str], list[str], list]:
     """Makes the edits. Returns the ids of the objects they changed, the names of the meshes that
     changed, whose files have to be written again, and for each edit what it reports: what to
     select after a change of topology, the UVs an unwrap or a pack made, or None."""
@@ -321,6 +329,8 @@ def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
                     report, made = scene_objects.join(op, obj, ready)
                 elif op["op"] == "separate":
                     report, made = scene_objects.separate(op, obj, ready)
+                elif op["op"] == "rebuild_quads":
+                    report, made = rebuild_quads.apply(op, obj, progress)
                 else:
                     report, made = scene_objects.remesh(op, obj)
             except RequestError as error:
@@ -383,6 +393,8 @@ def apply(ops: list[dict]) -> tuple[list[str], list[str], list]:
             touched = _users(mesh)
         reports.append(report)
         for each in touched:
+            if op["op"] not in ("rebuild_quads", "set_visible"):
+                rebuild_quads.mark_edited(each)
             each_id = each.get(scene_data.ID_PROP)
             if each_id and each_id not in changed:
                 changed.append(each_id)
