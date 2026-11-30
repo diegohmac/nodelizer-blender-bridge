@@ -340,7 +340,7 @@ class RebuildTests(unittest.TestCase):
             patch.object(rebuild, "targets", return_value=[100, 150, 200, 250, 300, 350, 400]),
         ):
             _, best, count, tries, wrap, cause, _, _, _, end = rebuild.solve(
-                sphere, dict(mode="shape", tolerance=0.005, sharp=False), lambda _: None,
+                sphere, dict(mode="shape", tolerance=0.005, sharp=False, symmetric=False), lambda _: None,
             )
         self.assertEqual(best[0], 0.03)
         self.assertIsNone(cause)
@@ -398,6 +398,43 @@ class RebuildTests(unittest.TestCase):
         try:
             self.assertFalse([edge for edge in bm.edges if len(edge.link_faces) != 2])
             self.assertEqual(report["rebuild"]["closedOpenings"], 0)
+        finally:
+            bm.free()
+
+    def test_same_on_left_and_right_keeps_openings_that_cross_the_mirror_plane(self):
+        from mathutils import Vector
+        from mathutils.kdtree import KDTree
+        from addon import edits, scene_data
+
+        # A UV sphere is mirror symmetric across x, unlike the icosphere. Open it at the top and bottom.
+        data = bpy.data.meshes.new("Source")
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1)
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if not -0.6 < f.calc_center_median().z < 0.7], context="FACES")
+        bm.to_mesh(data)
+        bm.free()
+        obj = bpy.data.objects.new("Body", data)
+        bpy.context.scene.collection.objects.link(obj)
+        scene_data.ensure_ids()
+        op = dict(op="rebuild_quads", object=obj[scene_data.ID_PROP], mode="faces", faces=400, tolerance=0.01, sharp=False, symmetric=True)
+        report = edits.apply([op])[2][0]
+        made = scene_data.by_id()[report["created"][0]["id"]]
+        bm = bmesh.new()
+        bm.from_mesh(made.data)
+        try:
+            self.assertFalse([edge for edge in bm.edges if len(edge.link_faces) > 2])
+            rim = [edge for edge in bm.edges if edge.is_boundary]
+            self.assertTrue(rim)
+            # The only openings are the source's own. Nothing stays open along the plane.
+            self.assertFalse([edge for edge in rim if all(abs(v.co.x) < 1e-4 for v in edge.verts)])
+            self.assertFalse([v for v in bm.verts if v.is_boundary and abs(v.co.z) < 0.35])
+            self.assertFalse([v for v in bm.verts if sum(edge.is_boundary for edge in v.link_edges) > 2])
+            tree = KDTree(len(bm.verts))
+            for vertex in bm.verts:
+                tree.insert(vertex.co, vertex.index)
+            tree.balance()
+            # Snapping to the source's own triangles moves twins by a little, far less than an edge.
+            self.assertLess(max(tree.find(Vector((-v.co.x, v.co.y, v.co.z)))[2] for v in bm.verts), 0.02)
         finally:
             bm.free()
 

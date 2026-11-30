@@ -300,9 +300,12 @@ class SourceSurface:
         return world @ self.inverse.T, world
 
 
-def source_boundary(segments, surface):
+def source_boundary(segments, surface, symmetric=False):
     if not segments:
         return None
+    if symmetric:
+        # Both sides of a mirrored result follow the right side's border, so its mirror image counts too.
+        segments = [*segments, *(((-a[0], a[1], a[2]), (-b[0], b[1], b[2])) for a, b in segments)]
     from mathutils.kdtree import KDTree
 
     positions = np.asarray(segments) @ surface.transform.T
@@ -426,7 +429,9 @@ def try_candidate(source, destination, count, op, seed, remaining, context, reco
         return None, "The repaired mesh had more faces than the source."
     reason, edges, left = quality.validate(starts, corners, raw, world, surface, boundary)
     if reason and edges is not None:
-        world = quality.repair_projection(starts, corners, raw, world, edges, surface, boundary)
+        # A mirrored rim can only follow one side's border, so the other side may need to move its rim to unfold.
+        outline = None if op["symmetric"] else boundary
+        world = quality.repair_projection(starts, corners, raw, world, edges, surface, outline)
         places = world @ surface.inverse.T
         reason, edges, left = quality.validate(starts, corners, raw, world, surface, boundary)
         if not reason and closed_openings:
@@ -523,7 +528,7 @@ def solve(obj, op, progress):
             destination = Path(folder) / "result.npz"
             counts = list(targets(before, op, surface))
             if not shared:
-                boundary = source_boundary(segments, surface)
+                boundary = source_boundary(segments, surface, op["symmetric"])
                 save_attempt_input(copy.data, source, op["sharp"])
                 context = surface, boundary, False, before
                 best, best_sharp, reason, end = try_targets(source, destination, op, deadline, progress, attempts, counts, context, 40)
@@ -533,7 +538,7 @@ def solve(obj, op, progress):
                     try:
                         border, pruned = remove_strays(spare.data)
                         save_attempt_input(spare.data, source, op["sharp"])
-                        context = surface, source_boundary(border, surface), False, before
+                        context = surface, source_boundary(border, surface, op["symmetric"]), False, before
                         pruned_counts = counts if op["mode"] == "shape" else counts[:1]
                         best, best_sharp, reason, end = try_targets(source, destination, op, deadline, progress, attempts, pruned_counts, context, 30)
                         if best is not None:
