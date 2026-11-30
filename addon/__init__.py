@@ -18,11 +18,12 @@ import atexit
 
 import bpy
 
-from . import convert, operators, panel, prepare, runtime, worker
+from . import bake_maps, convert, operators, panel, prepare, runtime, worker
 
 _classes = (*operators.classes, *panel.classes)
 _command = None
 _convert = None
+_bake_maps = None
 _worker = None
 
 
@@ -31,14 +32,15 @@ def _quit():
 
 
 def register():
-    global _command, _convert, _worker
+    global _command, _convert, _bake_maps, _worker
     for cls in _classes:
         bpy.utils.register_class(cls)
     _command = bpy.utils.register_cli_command(prepare.COMMAND, prepare.execute)
     _convert = bpy.utils.register_cli_command(convert.COMMAND, convert.execute)
+    _bake_maps = bpy.utils.register_cli_command(bake_maps.COMMAND, bake_maps.execute)
     _worker = bpy.utils.register_cli_command(worker.COMMAND, worker.execute)
-    # In the background (the prepare, convert and worker commands) there's no window and nothing
-    # to connect.
+    # In the background (the prepare, convert, bake maps and worker commands) there's no window
+    # and nothing to connect.
     # Persistent, since Blender drops other timers when it loads the file it was opened with.
     if not bpy.app.background:
         bpy.app.timers.register(runtime.start, first_interval=0.5, persistent=True)
@@ -46,7 +48,7 @@ def register():
 
 
 def unregister():
-    global _command, _convert, _worker
+    global _command, _convert, _bake_maps, _worker
     atexit.unregister(_quit)
     if bpy.app.timers.is_registered(runtime.start):
         bpy.app.timers.unregister(runtime.start)
@@ -57,6 +59,9 @@ def unregister():
     if _convert is not None:
         bpy.utils.unregister_cli_command(_convert)
         _convert = None
+    if _bake_maps is not None:
+        bpy.utils.unregister_cli_command(_bake_maps)
+        _bake_maps = None
     if _worker is not None:
         bpy.utils.unregister_cli_command(_worker)
         _worker = None

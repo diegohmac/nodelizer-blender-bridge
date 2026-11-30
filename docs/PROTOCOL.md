@@ -156,6 +156,109 @@ file of the same name among the model's own files when there is one. Added in br
 | 4 | The model couldn't be imported |
 | 6 | The model couldn't be exported |
 
+## The bake maps command
+
+```sh
+blender --background --addons bl_ext.user_default.nodelizer_bridge \
+  --command nodelizer_bake_maps <job folder>
+```
+
+Saves one model again in its own format with other maps on its materials, with no window and no
+socket. The host makes a folder named `bake-<uuid>` holding the model, the images to put on it and
+`job.json`:
+
+```json
+{
+  "schema": 1,
+  "input": "input.glb",
+  "repeat": 4,
+  "maps": {
+    "color": { "op": "adjust", "strength": 0.5 },
+    "normal": { "op": "remove" },
+    "roughness": { "op": "replace", "image": "orm.png", "channel": "g", "strength": 1 },
+    "height": { "op": "replace", "image": "height.png", "strength": 1, "display": "bump" }
+  }
+}
+```
+
+- `input` is `input.<glb|fbx|obj>`, or the OBJ of a bundle unpacked into `input/`, as for convert.
+  The result is in the same format: `result.glb`, `result.fbx`, or for an OBJ `result.zip` with
+  its .mtl and textures.
+- `maps` has at most one entry for each of `color`, `normal`, `roughness`, `metalness`, `emissive`,
+  `occlusion` and `height`. One left out is `keep`. Every material of the model gets the same:
+  - `keep`: as the file has it.
+  - `adjust`: the file's own map, with the material's factor multiplied by `strength`.
+  - `replace`: the image `image` (a `.png`, `.jpg` or `.jpeg` in the job folder) instead. Where a
+    material had no map there, the map drives the value fully before `strength` multiplies it:
+    roughness and metallic 1, emission white at 1. Otherwise the material's own factor times
+    `strength`.
+  - `remove`: no map, with the factor as the file has it.
+- `strength` is from 0 to 10, 1 when left out. `adjust` and `replace` take it.
+- `channel` says which color of a roughness, metallic or occlusion image holds the map: `r`, `g`,
+  `b` or `gray`. A GLB takes any of them; FBX and OBJ hold one gray image per map, so only `gray`.
+- `display` is `bump` or `displacement`, for `height` only.
+- `sizes`, for a roughness, metallic or occlusion `replace` only, names an image per size,
+  `{ "8x8": "roughness-1.png" }`, in place of `image` for each material whose map packed with this
+  one is that size: a GLB's packed map at each material's own size, so Blender never scales a map
+  the material keeps. Sizes, not material names, since names can be missing or shared. At most 64.
+- `repeat` repeats every texture of every material that many times, from more than 0 to 64. The
+  file's own texture scale is replaced and its offset kept.
+- `plain`, optional, is the look a mesh with no material gets, so the maps have somewhere to go:
+  `{ "color": [1, 1, 1], "roughness": 0.6, "metalness": 0 }`, each from 0 to 1. Such a mesh, like an
+  OBJ that came without an .mtl, gets one Principled BSDF named `Material` in that look, and an OBJ
+  goes out as `result.zip` with the .mtl it now has. An OBJ that came without normals goes out
+  without them too.
+
+The cutout a base color image makes follows the image through whatever glTF's importer puts
+between it and Alpha (its factor, its mask, a vertex color's alpha): a replaced image's alpha takes
+its place, and a hidden image leaves the factor and any vertex alpha. glTF holds no mask without a
+map, so a hidden masked image leaves the material opaque or clear against its cutoff, as Blender's
+importer makes such a material. An OBJ's `mtllib` is read as Blender reads it, and every factor its
+.mtl gives beside a map stays, the kept maps' too.
+
+Colors multiply as light. A GLB holds its factors as they are; FBX and OBJ readers take colors as
+sRGB, so their factor is decoded, multiplied and encoded again. An OBJ's `Ke` carries the glow's
+strength in its color, past 1 for a glow brighter than white.
+
+What Blender 5.2.3's exporters hold:
+
+| | GLB | FBX | OBJ |
+| --- | --- | --- | --- |
+| Maps | color, normal, roughness and metallic packed in one image, emissive, occlusion | color, normal, roughness and metallic (named `Roughness.*` and `Metallic.*`), emissive | color (`map_Kd`), normal (`map_Bump`), roughness (`map_Pr`), metallic (`map_Pm`), emissive (`map_Ke`) |
+| Factors beside a map | all, each at most 1 except normal and emission strength | color, emission (`EmissiveFactor`); no roughness or metallic factor, and Blender writes a normal map's strength as `BumpFactor`, which readers take for a bump map's | all: Blender writes only `-bm`, so the bridge adds `Kd`, `Ke`, `Pr` and `Pm` beside the maps itself |
+| Repeat | `KHR_texture_transform` | not written: Blender writes Scaling as 1 / repeat and other readers take it as the repeat, so the file keeps its own and `changed` names Repeat | `-s` on every map |
+| Rig | bones, every influence a vertex has, every clip | bones, every influence, every clip, each take under the name it came in with | none |
+
+When done, the bridge writes `result.json`:
+
+```json
+{
+  "schema": 1,
+  "file": "result.glb",
+  "left_out": ["height"],
+  "changed": [{ "channel": "metalness", "setting": "strength" }],
+  "materials": 2
+}
+```
+
+- `left_out`: maps the job asked to `adjust` or `replace` that the format can't hold, in the order
+  above. The rest is baked without them.
+- `changed`: a map written without a setting it asked for, as `strength` (a factor past what the
+  format holds, or none beside a map) or `repeat`. The map is written at the closest setting the
+  format holds.
+- `materials`: how many materials got the maps. Materials without a Principled BSDF are left as
+  they are.
+
+Nothing is read or written outside the job folder, as for convert. Added in bridge 2.20.0; the
+protocol didn't change.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done |
+| 2 | The job folder or job.json is wrong |
+| 4 | The model couldn't be imported |
+| 6 | The maps couldn't be applied, or the model couldn't be exported |
+
 ## The worker
 
 ```sh
@@ -676,6 +779,9 @@ data              the arrays, each starting on a multiple of 16 bytes
 | `groupIndex`, `groupWeight` | u16, f32 | weights | Each weight's vertex group (by the object's list) and value |
 
 ## Versions
+
+Bridge 2.20.0 added the bake maps command. The host asks for 2.20.0 or later only for it, so older
+bridges keep working for everything else.
 
 Bridge 2.8.0 added `assemble` and `assemble_parts`, which build a scene out of parts for the
 host's Assemble node, and exports write an object with a negative determinant as real geometry

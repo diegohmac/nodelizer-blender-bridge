@@ -38,7 +38,9 @@ fixed, checked edits, never code), saves the
 
 A **Convert** node set to Blender uses it too, without opening a window: Nodelizer runs
 `blender --background --command nodelizer_convert <job folder>`, which brings one model into an
-empty scene and saves it as GLB, FBX, OBJ, STL or USDZ.
+empty scene and saves it as GLB, FBX, OBJ, STL or USDZ. `nodelizer_bake_maps <job folder>` does
+the same for a GLB, FBX or OBJ in its own format, with the maps Nodelizer names put on its
+materials.
 
 ## What it will and won't do
 
@@ -66,6 +68,7 @@ addon/
   export.py              bring models into collections, export GLB and FBX
   prepare.py             the nodelizer_prepare command: make or update the scene
   convert.py             the nodelizer_convert command: save a model in another format
+  bake_maps.py           the nodelizer_bake_maps command: save a model again with other maps
   worker.py              the nodelizer_worker command: a background scene for Nodelizer's editor
   worker_protocol.py     the worker's requests and answers, checked without Blender
   assemble.py            scenes built from parts: each part one mesh object, copies sharing it
