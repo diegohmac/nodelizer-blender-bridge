@@ -51,7 +51,7 @@ def targets(faces, op, surface):
         for _ in range(5):
             yield min(op["faces"], 2**31 - 1)
         return
-    maximum = faces if faces < 20_000 else min(faces // 4, 100_000)
+    maximum = faces if faces < 20_000 else max(20_000, min(faces // 4, 100_000))
     target = max(500, min(4_000, math.ceil(faces / 16)))
     if faces >= 20_000:
         # Surface area gives a useful first density even when the source has many split triangles.
@@ -100,6 +100,7 @@ def prepare_winding(obj, scale):
         try:
             bm.from_mesh(obj.data)
             before = len(bm.verts)
+            clean = not any(len(edge.link_faces) > 2 for edge in bm.edges)
             if distance:
                 if isinstance(scale, float):
                     bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=distance / scale)
@@ -108,6 +109,10 @@ def prepare_winding(obj, scale):
                     bm.transform(basis)
                     bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=distance)
                     bm.transform(basis.inverted())
+            crowded = [edge for edge in bm.edges if len(edge.link_faces) > 2]
+            if distance and crowded and clean:
+                # A weld can leave a few edges with three faces. Part only those, not the whole weld.
+                bmesh.ops.split_edges(bm, edges=crowded)
             shared = any(len(edge.link_faces) > 2 for edge in bm.edges)
             if distance and shared:
                 continue
@@ -432,7 +437,7 @@ def try_candidate(source, destination, count, op, seed, remaining, context, reco
     if reason:
         return None, reason
 
-    miss, misses, result_tree = quality.measure(surface, raw, world, starts, corners, edges)
+    miss, misses, result_tree = quality.measure(surface, raw, world, starts, corners, edges, face_count)
     record.update(quads=int(np.count_nonzero(np.diff(starts) == 4)), miss=miss, openingsLeft=left)
     return (miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, left), None
 

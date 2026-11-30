@@ -31,6 +31,26 @@ def from_arrays(mesh, co, starts, corners):
     mesh.update(calc_edges=True)
 
 
+def close_seam(mesh):
+    """Blender mirrors the rebuilt half without joining it, so join the two rims on the mirror plane."""
+    import bmesh
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        lengths = sorted(edge.calc_length() for edge in bm.edges)
+        if not lengths:
+            return
+        reach = 0.1 * lengths[len(lengths) // 2]
+        seam = [v for v in bm.verts if v.is_boundary and abs(v.co.x) <= reach]
+        for vertex in seam:
+            vertex.co.x = 0
+        bmesh.ops.remove_doubles(bm, verts=seam, dist=reach * 1e-3)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+
+
 def main():
     source, destination, target, sharp, symmetric, parent, seed = sys.argv[sys.argv.index("--") + 1 :]
     expected = int(parent)
@@ -69,6 +89,8 @@ def main():
         target_faces=int(target),
         seed=int(seed),
     )
+    if "FINISHED" in result and mesh.use_mirror_x:
+        close_seam(obj.data)
     if "FINISHED" in result and len(obj.data.polygons):
         co, starts, corners = arrays(obj.data)
         np.savez(destination, co=co / scale, starts=starts, corners=corners)

@@ -350,6 +350,57 @@ class RebuildTests(unittest.TestCase):
         self.assertIsNone(wrap)
         self.assertEqual(end, "face_cap")
 
+    def test_faces_that_close_an_opening_do_not_count_as_straying(self):
+        from types import SimpleNamespace
+        from mathutils.bvhtree import BVHTree
+        from addon import quad_quality as quality
+
+        old = [(x, y, 0) for x in (0, 1, 2, 3) for y in (0, 1)]
+        surface = SimpleNamespace(samples=old, longest=3.0, tree=BVHTree.FromPolygons(old, [[0, 2, 3, 1], [4, 6, 7, 5]]))
+        new = numpy.array(old, dtype=float)
+        starts, corners = numpy.array([0, 4, 8, 12]), numpy.array([0, 2, 3, 1, 4, 6, 7, 5, 2, 4, 5, 3])
+        edges, _, _ = quality.edges_of(starts, corners)
+        self.assertAlmostEqual(quality.measure(surface, new, new, starts, corners, edges)[0], 0.5)
+        self.assertAlmostEqual(quality.measure(surface, new, new, starts, corners, edges, 2)[0], 0)
+
+    def test_a_weld_that_crowds_an_edge_still_joins_the_pieces(self):
+        from addon import rebuild_quads as rebuild, scene_data
+
+        data = bpy.data.meshes.new("Source")
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1)
+        edge = next(iter(bm.edges))
+        a, b = (bm.verts.new(v.co) for v in edge.verts)
+        bm.faces.new((a, b, bm.verts.new((a.co + b.co) * 0.4)))
+        bmesh.ops.split_edges(bm, edges=list(bm.edges))
+        bm.to_mesh(data)
+        bm.free()
+        obj = bpy.data.objects.new("Body", data)
+        bpy.context.scene.collection.objects.link(obj)
+        scene_data.ensure_ids()
+        copy, shared, welded, (piece_count, _, _) = rebuild.prepared_copy(obj)
+        try:
+            self.assertFalse(shared)
+            self.assertGreater(welded, 500)
+            self.assertLessEqual(piece_count, 2)
+        finally:
+            rebuild.remove_copy(copy)
+
+    def test_same_on_left_and_right_joins_the_two_halves(self):
+        from addon import edits, scene_data
+
+        obj = self.sphere("closed")
+        op = dict(op="rebuild_quads", object=obj[scene_data.ID_PROP], mode="faces", faces=400, tolerance=0.01, sharp=False, symmetric=True)
+        report = edits.apply([op])[2][0]
+        made = scene_data.by_id()[report["created"][0]["id"]]
+        bm = bmesh.new()
+        bm.from_mesh(made.data)
+        try:
+            self.assertFalse([edge for edge in bm.edges if len(edge.link_faces) != 2])
+            self.assertEqual(report["rebuild"]["closedOpenings"], 0)
+        finally:
+            bm.free()
+
     def test_starts_from_area_on_dense_meshes_and_below_the_cap_on_a_coarse_sphere(self):
         from types import SimpleNamespace
         from addon import rebuild_quads as rebuild
@@ -358,6 +409,7 @@ class RebuildTests(unittest.TestCase):
         coarse = SimpleNamespace(area=12.5, longest=2.0)
         dense = SimpleNamespace(area=6.7, longest=1.52)
         self.assertEqual(list(rebuild.targets(576, op, coarse)), [500, 576])
+        self.assertEqual(list(rebuild.targets(20_422, op, coarse))[-1], 20_000)
         self.assertEqual(list(rebuild.targets(497_000, op, dense)), [20_000, 60_000, 100_000])
         self.assertGreater(next(rebuild.targets(497_000, {**op, "tolerance": 0.005}, dense)), 20_000)
 

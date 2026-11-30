@@ -353,12 +353,17 @@ def largest(indices, sizes, limit):
     return indices
 
 
-def measure(surface, raw, pressed, starts, corners, edges):
+def measure(surface, raw, pressed, starts, corners, edges, kept=None):
+    """Faces after `kept` close an opening in the source, so they have no surface to miss."""
     from mathutils.bvhtree import BVHTree
 
     faces = [corners[a:b].tolist() for a, b in zip(starts, starts[1:])]
     result = BVHTree.FromPolygons(pressed.tolist(), faces)
     misses = np.zeros(len(pressed), dtype=np.float32)
+    kept = len(faces) if kept is None else kept
+    own = np.unique(corners[: starts[kept]])
+    if kept < len(faces):
+        edges = edges_of(starts[: kept + 1], corners[: starts[kept]])[0]
 
     def record(samples, owners):
         for point, indices in zip(samples.tolist(), owners):
@@ -367,9 +372,10 @@ def measure(surface, raw, pressed, starts, corners, edges):
 
     for points in (raw, pressed):
         tree = result if points is pressed else BVHTree.FromPolygons(points.tolist(), faces)
-        selected = sample_indices(len(points), VERTEX_SAMPLES)
+        selected = own[sample_indices(len(own), VERTEX_SAMPLES)]
         record(points[selected], selected)
-        triangles, _ = face_triangles(starts, corners, points)
+        triangles, face = face_triangles(starts, corners, points)
+        triangles = triangles[face < kept]
         areas = np.linalg.norm(normals(points, triangles), axis=1)
         sampled = triangles[largest(np.arange(len(triangles)), areas, FACE_SAMPLES)]
         centres = points[sampled].mean(axis=1)
