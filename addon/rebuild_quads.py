@@ -335,6 +335,31 @@ def mirrored_rim(segments, surface, world, starts, corners):
     return round(max(gaps) / typical, 2) if gaps and typical else 0
 
 
+def mirror_shape(raw, world, surface):
+    """Give each left vertex the mirror image of its twin's place, so both sides have one shape.
+
+    The halves leave the attempt as exact mirror images, so twins are found there. Pressing each
+    side onto a lopsided source would otherwise shape them differently.
+    """
+    from mathutils.kdtree import KDTree
+
+    before = raw @ surface.inverse.T
+    after = world @ surface.inverse.T
+    reach = surface.longest * 1e-6
+    right = np.flatnonzero(before[:, 0] > reach)
+    tree = KDTree(len(right))
+    for index in right:
+        tree.insert(before[index], int(index))
+    tree.balance()
+    for index in np.flatnonzero(before[:, 0] < -reach):
+        x, y, z = before[index]
+        _, twin, gap = tree.find((-x, y, z))
+        if twin is not None and gap <= reach:
+            after[index] = after[twin] * (-1, 1, 1)
+    after[np.abs(before[:, 0]) <= reach, 0] = 0
+    return after @ surface.transform.T
+
+
 def run_attempt(source, destination, count, op, timeout, seed=0):
     command = [
         bpy.app.binary_path, "--background", "--factory-startup", "--disable-autoexec",
@@ -433,6 +458,9 @@ def try_candidate(source, destination, count, op, seed, remaining, context, reco
     starts, corners, raw = quality.dissolve_collapsed_edges(starts, corners, raw)
     face_count = len(starts) - 1
     places, world = surface.press(raw @ surface.inverse.T)
+    if op["symmetric"]:
+        world = mirror_shape(raw, world, surface)
+        places = world @ surface.inverse.T
     starts, corners, raw, world, closed_openings, added_triangles = quad_openings.fill_openings(
         starts, corners, raw, world, surface, boundary,
     )
@@ -446,6 +474,8 @@ def try_candidate(source, destination, count, op, seed, remaining, context, reco
         # A mirrored rim can only follow one side's border, so the other side may need to move its rim to unfold.
         outline = None if op["symmetric"] else boundary
         world = quality.repair_projection(starts, corners, raw, world, edges, surface, outline)
+        if op["symmetric"]:
+            world = mirror_shape(raw, world, surface)
         places = world @ surface.inverse.T
         reason, edges, left = quality.validate(starts, corners, raw, world, surface, boundary)
         if not reason and closed_openings:
@@ -457,8 +487,13 @@ def try_candidate(source, destination, count, op, seed, remaining, context, reco
         return None, reason
 
     miss, misses, result_tree = quality.measure(surface, raw, world, starts, corners, edges, face_count)
+    mirrored = 0
+    if op["symmetric"]:
+        # The left copies the right, so only the right says how well the quads fit the source.
+        # What the whole mesh misses is how lopsided the source is.
+        mirrored, miss = miss, float(misses[places[:, 0] >= 0].max(initial=0))
     record.update(quads=int(np.count_nonzero(np.diff(starts) == 4)), miss=miss, openingsLeft=left)
-    return (miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, left), None
+    return (miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, mirrored, left), None
 
 
 def try_targets(source, destination, op, deadline, progress, attempts, counts, context, fallback_reserve=0):
@@ -621,7 +656,7 @@ def apply(op, source, progress):
         surface, best, piece_count, attempts, wrap, cause, welded, dropped, best_sharp, end, border = solve(source, op, progress)
     except (RuntimeError, ValueError, OSError, np.linalg.LinAlgError) as cause:
         raise RequestError(f"{error} {cause}".strip(), "rebuild_failed") from cause
-    miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, left = best
+    miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, mirrored, left = best
     lost = quality.measure_lost(surface, result_tree)
     moved = mirrored_rim(border, surface, world, starts, corners) if op["symmetric"] else 0
     old = None
@@ -677,6 +712,7 @@ def apply(op, source, progress):
             "addedTriangles": added_triangles,
             **({"sharpFallback": True} if op["sharp"] and not best_sharp else {}),
             **({"mirroredRim": moved} if moved else {}),
+            **({"mirrorMiss": mirrored / surface.longest} if op["symmetric"] else {}),
             **({"searchEnd": end} if op["mode"] == "shape" else {}),
             **({"budgetSeconds": TOTAL_SECONDS} if op["mode"] == "shape" and end == "time" else {}),
             **({"welded": welded} if welded else {}),

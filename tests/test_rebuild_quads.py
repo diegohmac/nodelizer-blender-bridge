@@ -401,6 +401,22 @@ class RebuildTests(unittest.TestCase):
         finally:
             bm.free()
 
+    def test_same_on_left_and_right_mirrors_the_shape_of_a_lopsided_source(self):
+        from addon import edits, scene_data
+
+        obj = self.sphere("closed")
+        # Swell the left side, so the two sides of the source differ in shape.
+        for vertex in obj.data.vertices:
+            if vertex.co.x < 0:
+                vertex.co.y *= 1 - 0.3 * vertex.co.x
+        op = dict(op="rebuild_quads", object=obj[scene_data.ID_PROP], mode="faces", faces=400, tolerance=0.01, sharp=False, symmetric=True)
+        report = edits.apply([op])[2][0]
+        made = scene_data.by_id()[report["created"][0]["id"]]
+        places = {tuple(round(value, 5) for value in vertex.co) for vertex in made.data.vertices}
+        self.assertTrue(all((-x, y, z) in places or (x == 0 and (0.0, y, z) in places) for x, y, z in places))
+        # The right side fits the source. The left is its mirror image, which the source is not.
+        self.assertGreater(report["rebuild"]["mirrorMiss"], 2 * report["rebuild"]["fraction"])
+
     def test_measures_how_far_a_mirrored_rim_sits_from_the_source_border(self):
         import numpy as np
         from addon import rebuild_quads as rebuild
