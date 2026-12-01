@@ -339,7 +339,7 @@ class RebuildTests(unittest.TestCase):
             patch.object(quality, "measure", side_effect=records),
             patch.object(rebuild, "targets", return_value=[100, 150, 200, 250, 300, 350, 400]),
         ):
-            _, best, count, tries, wrap, cause, _, _, _, end = rebuild.solve(
+            _, best, count, tries, wrap, cause, _, _, _, end, _ = rebuild.solve(
                 sphere, dict(mode="shape", tolerance=0.005, sharp=False, symmetric=False), lambda _: None,
             )
         self.assertEqual(best[0], 0.03)
@@ -400,6 +400,33 @@ class RebuildTests(unittest.TestCase):
             self.assertEqual(report["rebuild"]["closedOpenings"], 0)
         finally:
             bm.free()
+
+    def test_measures_how_far_a_mirrored_rim_sits_from_the_source_border(self):
+        import numpy as np
+        from addon import rebuild_quads as rebuild
+
+        def sheet(name, left_top):
+            # A flat sheet of faces 0.2 tall across the mirror plane. Its left side may stop short of the top.
+            data = bpy.data.meshes.new(name)
+            bm = bmesh.new()
+            bmesh.ops.create_grid(bm, x_segments=20, y_segments=10, size=1)
+            bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().x < 0 and f.calc_center_median().y > left_top], context="FACES")
+            segments = rebuild.boundary_segments(bm)
+            bm.to_mesh(data)
+            bm.free()
+            obj = bpy.data.objects.new(name, data)
+            bpy.context.scene.collection.objects.link(obj)
+            return obj, segments
+
+        # The result is the whole sheet in quads 0.1 wide, as a mirrored rebuild of the right side makes it.
+        side = np.linspace(-1, 1, 21)
+        world = np.array([(x, y, 0) for y in side for x in side])
+        corners = np.array([(r * 21 + c, r * 21 + c + 1, r * 21 + c + 22, r * 21 + c + 21) for r in range(20) for c in range(20)]).ravel()
+        starts = np.arange(0, len(corners) + 1, 4)
+        for name, left_top, expected in (("Even", 1, 0), ("Lopsided", 0.5, 4)):
+            obj, segments = sheet(name, left_top)
+            moved = rebuild.mirrored_rim(segments, rebuild.SourceSurface(obj), world, starts, corners)
+            self.assertAlmostEqual(moved, expected, delta=0.1)
 
     def test_same_on_left_and_right_keeps_openings_that_cross_the_mirror_plane(self):
         from mathutils import Vector

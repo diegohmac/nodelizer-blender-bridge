@@ -321,6 +321,20 @@ def source_boundary(segments, surface, symmetric=False):
     return tree
 
 
+def mirrored_rim(segments, surface, world, starts, corners):
+    """How far a mirrored result's rim sits from the source's own border, in typical edge lengths."""
+    own, both = source_boundary(segments, surface), source_boundary(segments, surface, True)
+    if own is None:
+        return 0
+    edges, uses, _ = quality.edges_of(starts, corners)
+    typical = float(np.median(quality.edge_lengths(world, edges)))
+    reach = quality.boundary_reach(surface, typical)
+    rim = world[np.unique(edges[uses == 1])].tolist()
+    # Small openings left away from the border are not part of the outline.
+    gaps = [own.find(point)[2] for point in rim if both.find(point)[2] <= reach]
+    return round(max(gaps) / typical, 2) if gaps and typical else 0
+
+
 def run_attempt(source, destination, count, op, timeout, seed=0):
     command = [
         bpy.app.binary_path, "--background", "--factory-startup", "--disable-autoexec",
@@ -521,6 +535,7 @@ def solve(obj, op, progress):
     copy, shared, welded, (piece_count, substantial, segments) = prepared_copy(obj)
     best, best_sharp, reason, end, attempts, wrap, cause = None, False, None, None, [], None, None
     dropped = 0
+    border = segments
     sweep_stale_folders()
     try:
         with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as folder:
@@ -536,19 +551,20 @@ def solve(obj, op, progress):
                     # Only try pruning stray pieces after the whole welded surface has failed.
                     spare = bpy.data.objects.new("QuadriFlow without stray pieces", copy.data.copy())
                     try:
-                        border, pruned = remove_strays(spare.data)
+                        kept_border, pruned = remove_strays(spare.data)
                         save_attempt_input(spare.data, source, op["sharp"])
-                        context = surface, source_boundary(border, surface, op["symmetric"]), False, before
+                        context = surface, source_boundary(kept_border, surface, op["symmetric"]), False, before
                         pruned_counts = counts if op["mode"] == "shape" else counts[:1]
                         best, best_sharp, reason, end = try_targets(source, destination, op, deadline, progress, attempts, pruned_counts, context, 30)
                         if best is not None:
-                            dropped = pruned
+                            dropped, border = pruned, kept_border
                     finally:
                         remove_copy(spare)
             if best is None and deadline - time.monotonic() > 1:
                 cause = "pieces" if substantial else "edges" if shared else "result"
                 wrap = prepare_wrap(copy, surface, op, piece_count, deadline)
                 save_attempt_input(copy.data, source, op["sharp"])
+                border = None
                 best, best_sharp, why, end = try_targets(
                     source, destination, op, deadline, progress, attempts, counts, (surface, None, True, before),
                 )
@@ -557,7 +573,7 @@ def solve(obj, op, progress):
         remove_copy(copy)
     if best is None:
         raise RuntimeError(reason or "Blender took too long.")
-    return surface, best, piece_count, attempts, wrap, cause, welded, dropped, best_sharp, end
+    return surface, best, piece_count, attempts, wrap, cause, welded, dropped, best_sharp, end, border
 
 
 def wrap_resolution(op):
@@ -602,11 +618,12 @@ def transfer(source, obj, surface, world):
 def apply(op, source, progress):
     error = f"{source.name} could not be rebuilt as quads."
     try:
-        surface, best, piece_count, attempts, wrap, cause, welded, dropped, best_sharp, end = solve(source, op, progress)
+        surface, best, piece_count, attempts, wrap, cause, welded, dropped, best_sharp, end, border = solve(source, op, progress)
     except (RuntimeError, ValueError, OSError, np.linalg.LinAlgError) as cause:
         raise RequestError(f"{error} {cause}".strip(), "rebuild_failed") from cause
     miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, left = best
     lost = quality.measure_lost(surface, result_tree)
+    moved = mirrored_rim(border, surface, world, starts, corners) if op["symmetric"] else 0
     old = None
     names = set()
     for obj in scene_data.scene_objects():
@@ -659,6 +676,7 @@ def apply(op, source, progress):
             "openingsLeft": left,
             "addedTriangles": added_triangles,
             **({"sharpFallback": True} if op["sharp"] and not best_sharp else {}),
+            **({"mirroredRim": moved} if moved else {}),
             **({"searchEnd": end} if op["mode"] == "shape" else {}),
             **({"budgetSeconds": TOTAL_SECONDS} if op["mode"] == "shape" and end == "time" else {}),
             **({"welded": welded} if welded else {}),
