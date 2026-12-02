@@ -472,6 +472,120 @@ class RequestTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "op_invalid")
             self.assertEqual(caught.exception.index, 0)
 
+    def test_takes_the_eight_clip_edits_with_their_fields_only(self):
+        clip, other, obj = "a" * 12, "b" * 12, "c" * 12
+        sha = "d" * 64
+        file = os.path.join(EDITS, "ops", sha + ".bin")
+        ops = [
+            {"op": "add_clip", "clip": clip, "name": "Walk", "range": [0, 48]},
+            {"op": "add_clip", "clip": other, "name": "Walk 2", "range": [-2.5, 10], "copy": clip},
+            {"op": "remove_clip", "clip": clip},
+            {"op": "rename_clip", "clip": clip, "name": "Run"},
+            {"op": "set_clip", "clip": clip, "range": [4, 4]},
+            {"op": "set_frame_rate", "rate": 29.97},
+            {"op": "set_curves", "clip": clip, "channels": 2, "count": 5, "data": sha, "file": file},
+            {
+                "op": "remove_curves",
+                "clip": clip,
+                "channels": [
+                    {"object": obj, "path": "location", "index": 2},
+                    {"object": obj, "bone": "Hips", "path": "rotation_quaternion", "index": 3},
+                ],
+            },
+            {"op": "untie_curves", "clip": clip, "object": obj},
+        ]
+        checked = wp.check_ops(json.loads(json.dumps(ops)))
+        self.assertEqual([op["op"] for op in checked[1:]], list(wp.CLIPS))
+        self.assertEqual(checked[0], {"op": "add_clip", "clip": clip, "name": "Walk", "range": [0.0, 48.0]})
+        self.assertEqual(checked[1]["copy"], clip)
+        self.assertEqual(checked[5], {"op": "set_frame_rate", "rate": 29.97})
+        self.assertEqual(checked[6], {"op": "set_curves", "clip": clip, "channels": 2, "count": 5, "data": sha, "file": file})
+        self.assertEqual(checked[7]["channels"][1], {"object": obj, "bone": "Hips", "path": "rotation_quaternion", "index": 3})
+        self.assertEqual(checked[8], {"op": "untie_curves", "clip": clip, "object": obj})
+        for op in checked[:-1]:
+            self.assertNotIn("object", op)
+        self.assertTrue(set(wp.CLIPS) <= set(wp.OPS) and set(wp.CLIPS) <= set(wp.UNNUMBERED))
+        # Clip edits never pass through the check that reads `object`.
+        self.assertEqual(wp.check_op({"op": "remove_clip", "clip": clip}, 0), {"op": "remove_clip", "clip": clip})
+        channel = ops[7]["channels"][0]
+        bad = [
+            # Fields that aren't allowed, or are missing.
+            {**ops[0], "object": obj},
+            {**ops[0], "extra": 1},
+            {k: v for k, v in ops[0].items() if k != "range"},
+            {**ops[2], "name": "Walk"},
+            {**ops[3], "range": [0, 1]},
+            {**ops[4], "name": "Walk"},
+            {**ops[5], "clip": clip},
+            {**ops[6], "channels_list": []},
+            {**ops[7], "count": 1},
+            {**ops[8], "name": "Walk"},
+            {k: v for k, v in ops[8].items() if k != "object"},
+            # Ids.
+            {**ops[0], "clip": "A" * 12},
+            {**ops[0], "clip": "a" * 11},
+            {**ops[1], "copy": "xyz"},
+            {**ops[8], "object": "Sword"},
+            # Names: 1 to 63 bytes, no NUL, nothing to trim.
+            {**ops[0], "name": ""},
+            {**ops[0], "name": " Walk"},
+            {**ops[0], "name": "Walk\u00a0"},
+            {**ops[0], "name": "W\0alk"},
+            {**ops[0], "name": "é" * 32},
+            {**ops[0], "name": 3},
+            # Ranges.
+            {**ops[0], "range": [10, 0]},
+            {**ops[0], "range": [0]},
+            {**ops[0], "range": [0, wp.MAX_FRAME + 1]},
+            {**ops[0], "range": [0, float("nan")]},
+            {**ops[0], "range": [0, True]},
+            {**ops[4], "range": "0-48"},
+            # Frame rates from 1 to 240.
+            {**ops[5], "rate": 0.5},
+            {**ops[5], "rate": 240.5},
+            {**ops[5], "rate": float("inf")},
+            {**ops[5], "rate": True},
+            {**ops[5], "rate": "24"},
+            # A curves file.
+            {**ops[6], "channels": 0},
+            {**ops[6], "channels": wp.MAX_CURVE_CHANNELS + 1},
+            {**ops[6], "count": 1},
+            {**ops[6], "count": wp.MAX_CURVE_KEYS + 1},
+            {**ops[6], "channels": 1.5},
+            {**ops[6], "data": "x" * 64},
+            {**ops[6], "file": "/tmp/elsewhere/curves.bin"},
+            {**ops[6], "file": file[:-4] + ".txt"},
+            # Channels to remove.
+            {**ops[7], "channels": []},
+            {**ops[7], "channels": [channel] * 2},
+            {**ops[7], "channels": [channel] * (wp.MAX_CURVE_CHANNELS + 1)},
+            {**ops[7], "channels": [{**channel, "path": "value"}]},
+            {**ops[7], "channels": [{**channel, "path": "location", "index": 3}]},
+            {**ops[7], "channels": [{**channel, "path": "rotation_quaternion", "index": 4}]},
+            {**ops[7], "channels": [{**channel, "index": -1}]},
+            {**ops[7], "channels": [{**channel, "bone": ""}]},
+            {**ops[7], "channels": [{**channel, "bone": "b" * 256}]},
+            {**ops[7], "channels": [{**channel, "object": "x"}]},
+            {**ops[7], "channels": [{**channel, "shape": "Smile"}]},
+            {**ops[7], "channels": [{k: v for k, v in channel.items() if k != "index"}]},
+            {**ops[7], "channels": ["location"]},
+        ]
+        for op in bad:
+            with self.assertRaises(wp.RequestError, msg=repr(op)) as caught:
+                wp.check_ops([ops[5], op])
+            self.assertEqual(caught.exception.code, "op_invalid")
+            self.assertEqual(caught.exception.index, 1)
+        # The limits themselves are taken.
+        for good in (
+            {**ops[0], "name": "é" * 31 + "a"},
+            {**ops[5], "rate": 1},
+            {**ops[5], "rate": 240},
+            {**ops[0], "range": [-wp.MAX_FRAME, wp.MAX_FRAME]},
+            {**ops[6], "channels": wp.MAX_CURVE_CHANNELS, "count": wp.MAX_CURVE_KEYS},
+            {**ops[7], "channels": [{**channel, "bone": "b" * 255}]},
+        ):
+            wp.check_ops([good])
+
     def test_takes_a_model_into_a_scene_an_export_of_some_objects_and_a_deletion(self):
         source = os.path.join(EDITS, "source", "input.glb")
         request = wp.decode(
@@ -503,6 +617,37 @@ class RequestTests(unittest.TestCase):
                 wp.decode(run(step))
         with self.assertRaises(wp.RequestError):
             wp.check_ops([{"op": "delete_object", "object": "a", "extra": 1}])
+
+    def test_import_and_add_take_clip_names_and_nothing_else_in_them(self):
+        source = os.path.join(EDITS, "source", "input.glb")
+        names = {"human_000000": "Arm stretching", "x" * 255: "y" * 255, "Ação": "Ação de teste"}
+        for step in (
+            {"type": "import", "key": "n:1", "source": source},
+            {"type": "add", "from": "n:1", "to": "n:2", "source": source},
+        ):
+            checked = wp.decode(run({**step, "clipNames": names}))["steps"][0]
+            self.assertEqual(checked["clipNames"], names)
+            self.assertNotIn("clipNames", wp.decode(run(step))["steps"][0])
+            self.assertEqual(wp.decode(run({**step, "clipNames": {}}))["steps"][0]["clipNames"], {})
+            many = {f"clip_{i}": f"Clip {i}" for i in range(wp.MAX_CLIP_NAMES)}
+            self.assertEqual(len(wp.decode(run({**step, "clipNames": many}))["steps"][0]["clipNames"]), 5000)
+            for bad in (
+                [],
+                "Walk",
+                None,
+                {**many, "one more": "One more"},
+                {"": "Empty"},
+                {"walk": ""},
+                {"x" * 256: "Long"},
+                {"walk": "y" * 256},
+                {"wa\0lk": "Walk"},
+                {"walk": "Wa\0lk"},
+                {"walk": 1},
+                {"walk": None},
+                {"walk": ["Walk"]},
+            ):
+                with self.assertRaises(wp.RequestError, msg=repr(bad)[:80]):
+                    wp.decode(run({**step, "clipNames": bad}))
 
     def test_takes_hiding_and_showing(self):
         hide = {"op": "set_visible", "object": "a", "visible": False}

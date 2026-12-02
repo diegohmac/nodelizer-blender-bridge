@@ -16,6 +16,7 @@ from mathutils import Quaternion
 
 from . import (
     apply_transform,
+    clips,
     meshfile,
     objects as scene_objects,
     rebuild_quads,
@@ -25,6 +26,7 @@ from . import (
     uvs,
 )
 from .worker_protocol import (
+    CLIPS,
     MAX_COORDINATE,
     OBJECTS,
     TOPOLOGY,
@@ -110,8 +112,12 @@ def check(ops: list[dict]) -> tuple[dict, list]:
     A change of topology numbers a mesh's components anew, so it has to be the last edit naming
     components of its mesh in a batch: anything after it would name components of a mesh it can't
     know yet. Joining, separating and remeshing number them anew too, and a join takes objects out
-    of the scene, which nothing after it may name."""
+    of the scene, which nothing after it may name.
+
+    Clip edits are checked by clips.State against the clips as the edits before them leave them,
+    before anything reads an object: seven of them name none."""
     objects = scene_data.by_id()
+    clip_state = clips.State(objects) if any(op["op"] in CLIPS for op in ops) else None
     prepared = []
     topologies: dict = {}
     last = {}
@@ -128,6 +134,8 @@ def check(ops: list[dict]) -> tuple[dict, list]:
     # Meshes a change of topology earlier in the batch leaves other than they're read now.
     reshaped: set = set()
     for index, op in enumerate(ops):
+        if op["op"] in CLIPS:
+            continue
         obj = objects.get(op["object"])
         names_components = op["op"] not in UNNUMBERED and op.get("mode") != "loose"
         if obj is not None and names_components and obj.type == "MESH" and obj.data:
@@ -147,7 +155,16 @@ def check(ops: list[dict]) -> tuple[dict, list]:
         return topologies[mesh.name_full]
 
     rebuilt = set()
+    # Objects edits earlier in the list mark edited, which a rebuild then leaves in place.
+    edited: set = set()
     for index, op in enumerate(ops):
+        if op["op"] in CLIPS:
+            try:
+                prepared.append(clips.check(op, clip_state))
+            except RequestError as error:
+                error.index = index
+                raise
+            continue
         obj = objects.get(op["object"])
         try:
             if op["object"] in rebuilt or any(each in rebuilt for each in op.get("objects", [])):
@@ -169,9 +186,14 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                         raise RequestError("a join has to come after its meshes' edits", "op_invalid")
                     anew.add(each.data.name_full)
                 gone.update(op["objects"])
+                if clip_state is not None:
+                    for source in sources:
+                        clip_state.object_gone(source)
                 prepared.append(sources)
             elif op["op"] == "delete_object":
                 gone.add(op["object"])
+                if clip_state is not None:
+                    clip_state.object_gone(obj)
                 prepared.append(None)
             elif op["op"] == "separate":
                 mesh = is_mesh(obj)
@@ -179,9 +201,18 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                     raise RequestError("a separation has to be its mesh's last edit", "op_invalid")
                 prepared.append(scene_objects.check_separate(op, obj, read(mesh)))
                 anew.add(mesh.name_full)
+                if clip_state is not None:
+                    clip_state.separated(obj)
             elif op["op"] == "rebuild_quads":
                 is_mesh(obj)
                 rebuilt.add(op["object"])
+                # A rebuild replaces the source's last rebuild, unless that was edited since:
+                # nothing after it may name the object it removes.
+                old = rebuild_quads.replaced(op["object"], edited)
+                if old is not None:
+                    gone.add(old.get(scene_data.ID_PROP))
+                    if clip_state is not None:
+                        clip_state.object_gone(old)
                 prepared.append(None)
             elif op["op"] == "remesh":
                 mesh = is_mesh(obj)
@@ -190,6 +221,8 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                 known = mesh.name_full not in anew and mesh.name_full not in reshaped
                 scene_objects.check_remesh(op, obj, known)
                 anew.add(mesh.name_full)
+                if clip_state is not None:
+                    clip_state.keys_cleared(obj)
                 prepared.append(None)
             elif op["op"] == "apply_transform":
                 apply_transform.check(op, obj, scales.get(obj), rotations.get(obj))
@@ -240,6 +273,9 @@ def check(ops: list[dict]) -> tuple[dict, list]:
                 prepared.append(topology.check_face_hide(op, mesh))
             else:
                 prepared.append(None)
+            if op["op"] not in ("rebuild_quads", "set_visible"):
+                edited.add(op["object"])
+                edited.update(op.get("objects", []))
         except RequestError as error:
             error.index = index
             raise
@@ -311,12 +347,21 @@ def _set_weights(obj, op: dict, vertices: np.ndarray, groups: np.ndarray, weight
 def apply(ops: list[dict], progress=lambda count: None) -> tuple[list[str], list[str], list]:
     """Makes the edits. Returns the ids of the objects they changed, the names of the meshes that
     changed, whose files have to be written again, and for each edit what it reports: what to
-    select after a change of topology, the UVs an unwrap or a pack made, or None."""
+    select after a change of topology, the UVs an unwrap or a pack made, or None. A clip edit
+    reports nothing and changes no object."""
     objects, prepared = check(ops)
     changed = []
     meshes = []
     reports = []
     for index, (op, ready) in enumerate(zip(ops, prepared)):
+        if op["op"] in CLIPS:
+            try:
+                clips.apply(op, ready)
+            except RequestError as error:
+                error.index = index
+                raise
+            reports.append(None)
+            continue
         obj = objects[op["object"]]
         report = None
         if op["op"] in OBJECTS:

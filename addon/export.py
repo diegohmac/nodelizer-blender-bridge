@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import bpy
 from mathutils import Matrix
@@ -152,9 +152,20 @@ def only(objects):
                 pass
 
 
-def export_glb(path: str, objects=None):
+def export_glb(path: str, objects=None, clips: bool = False):
+    """With `clips`, one animation per clip (see clips.py), named after it, starting at zero, moving
+    only what the clip has channels for."""
     temporary = path[: -len(".glb")] + ".partial.glb"
-    with object_mode(), outward(), only(objects) as some:
+    animation = {}
+    if clips:
+        animation = _options(
+            bpy.ops.export_scene.gltf,
+            export_animation_mode="ACTIONS",
+            export_frame_range=False,
+            export_anim_slide_to_zero=True,
+            export_anim_single_armature=False,
+        )
+    with object_mode(), outward(), only(objects) as some, _at_rest(clips), _gltf_rate(clips):
         bpy.ops.export_scene.gltf(
             filepath=temporary,
             export_format="GLB",
@@ -164,13 +175,18 @@ def export_glb(path: str, objects=None):
             export_animations=True,
             export_cameras=False,
             export_lights=False,
+            **animation,
         )
     _replace(temporary, path)
 
 
-def export_fbx(path: str, objects=None):
+def export_fbx(path: str, objects=None, clips: bool = False):
+    """With `clips`, one take per clip (see fbx_takes.py)."""
+    from . import fbx_takes
+
     temporary = path[: -len(".fbx")] + ".partial.fbx"
-    with object_mode(), outward(), only(objects) as some:
+    takes = fbx_takes.takes() if clips else nullcontext()
+    with object_mode(), outward(), only(objects) as some, _at_rest(clips), takes:
         bpy.ops.export_scene.fbx(
             filepath=temporary,
             use_selection=some,
@@ -186,12 +202,29 @@ def export_fbx(path: str, objects=None):
     _replace(temporary, path)
 
 
-def export(path: str, fmt: str, objects=None):
-    """Exports the scene, or with `objects` only those and what they need."""
+def _at_rest(clips: bool):
+    if not clips:
+        return nullcontext()
+    from . import clips as layout
+
+    return layout.at_rest()
+
+
+def _gltf_rate(clips: bool):
+    if not clips:
+        return nullcontext()
+    from . import clips as layout
+
+    return layout.gltf_rate()
+
+
+def export(path: str, fmt: str, objects=None, clips: bool = False):
+    """Exports the scene, or with `objects` only those and what they need. `clips` is for scenes in
+    the clip layout, the worker's: each clip becomes one animation or take."""
     if fmt == "glb":
-        export_glb(path, objects)
+        export_glb(path, objects, clips)
     elif fmt == "fbx":
-        export_fbx(path, objects)
+        export_fbx(path, objects, clips)
     else:
         raise ValueError("unknown format")
 

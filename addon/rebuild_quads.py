@@ -17,7 +17,7 @@ import bmesh
 import bpy
 import numpy as np
 
-from . import quad_attempt, quad_openings, quad_quality as quality, scene_data, shading
+from . import clips, quad_attempt, quad_openings, quad_quality as quality, scene_data, shading
 from .worker_protocol import MAX_REMESH_CELLS, RequestError
 
 REPORT_PROP = "nodelizer_quad_rebuild"
@@ -39,6 +39,22 @@ def report_of(obj):
         if isinstance(report, dict) and "source" in report:
             return report
     return None
+
+
+def replaced(source_id, edited=()):
+    """The earlier rebuild of a source that rebuilding it again replaces: one not edited since.
+    `edited` holds ids of objects edits earlier in the same list will have marked edited."""
+    old = None
+    for obj in scene_data.scene_objects():
+        report = report_of(obj)
+        if (
+            report
+            and report["source"] == source_id
+            and not obj.get(EDITED_PROP, False)
+            and obj.get(scene_data.ID_PROP) not in edited
+        ):
+            old = obj
+    return old
 
 
 def mark_edited(obj):
@@ -659,13 +675,8 @@ def apply(op, source, progress):
     miss, misses, places, world, starts, corners, result_tree, closed_openings, added_triangles, mirrored, left = best
     lost = quality.measure_lost(surface, result_tree)
     moved = mirrored_rim(border, surface, world, starts, corners) if op["symmetric"] else 0
-    old = None
-    names = set()
-    for obj in scene_data.scene_objects():
-        names.add(obj.name)
-        report = report_of(obj)
-        if report and report["source"] == op["object"] and not obj.get(EDITED_PROP, False):
-            old = obj
+    old = replaced(op["object"])
+    names = {obj.name for obj in scene_data.scene_objects()}
     label = f"{source.name} quads"
     if old is not None:
         label = old.name
@@ -729,7 +740,10 @@ def apply(op, source, progress):
     made.matrix_world = source.matrix_world.copy()
     removed = [old[scene_data.ID_PROP]] if old else []
     if old is not None:
+        # Its slots in every clip go with it, unless another object still plays them.
+        slots = clips.leaving([old])
         remove_copy(old)
+        clips.drop_unowned(slots)
     made.name = label
     scene_data.set_visible(source, False)
     scene_data.set_visible(made, True)

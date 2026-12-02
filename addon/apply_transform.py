@@ -6,7 +6,7 @@ from __future__ import annotations
 import bpy
 from mathutils import Matrix
 
-from . import scene_data
+from . import clips, scene_data
 from .worker_protocol import RequestError
 
 UNEVEN_RIG = "This rig is scaled unevenly. Applying would change how it poses and animates."
@@ -72,7 +72,7 @@ def _multiply_curve(curve, factor):
         key.handle_right.y = right * factor
     for point in curve.sampled_points:
         point.co.y *= factor
-    curve.update()
+    # The handles are scaled above. The bridge never has Blender recalculate them.
 
 
 def _pose_channels(obj, magnitude, reflected):
@@ -109,18 +109,17 @@ def _pose_channels(obj, magnitude, reflected):
 
         if not any(factor_for(curve) != 1 for curve in _curves(action, slot)):
             continue
-        shared = (
-            any(user != obj for user in slot.users()) if slot
-            else action.users > len(uses) + int(action.use_fake_user)
-        )
-        if shared:
+        if slot:
+            # Another owner of the slot would be moved wrongly by the scaled curves: the rig gets a
+            # slot of its own in the same action, with copies of them. The action and its clip id
+            # stay as they are.
+            owners = clips.slot_owners().get((action.as_pointer(), slot.handle), [])
+            if any(owner != obj for owner in owners):
+                slot = clips.own_slot(obj, action, slot)
+        elif action.users > len(uses) + int(action.use_fake_user):
             action = action.copy()
-            if slot:
-                slot = next(copy for copy in action.slots if copy.identifier == slot.identifier)
             for binding in uses:
                 binding.action = action
-                if slot:
-                    binding.action_slot = slot
         for curve in _curves(action, slot):
             factor = factor_for(curve)
             if factor != 1:

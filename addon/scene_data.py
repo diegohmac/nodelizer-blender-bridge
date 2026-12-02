@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What the worker writes for the host about the scene it holds.
 
-A snapshot is `<name>.json`, describing every object in the scene, beside `mesh/<sha256>.bin`, one
-editable mesh file per mesh (see meshfile.py), and `appearance/<sha256>.glb`, the scene's
-materials and textures. The host draws the scene from these without asking Blender again.
+A snapshot is `<name>.json`, describing every object in the scene and its animation clips, beside
+`mesh/<sha256>.bin`, one editable mesh file per mesh (see meshfile.py), `anim/<sha256>.bin`, one
+clip file per clip (see clips.py), and `appearance/<sha256>.glb`, the scene's materials and
+textures. The host draws the scene from these without asking Blender again.
 Coordinates are Blender's own: metres, Z up, -Y forward, matrices column by column.
 """
 
@@ -22,7 +23,7 @@ from mathutils import Quaternion
 
 from . import meshfile, shading
 
-SCHEMA = 1
+SCHEMA = 2
 # Each object's id, kept in the .blend so it outlives renames.
 ID_PROP = "nodelizer_id"
 
@@ -89,22 +90,33 @@ def _delta(obj) -> dict | None:
 
 
 def _bones(obj) -> list[dict]:
-    names = {}
     bones = []
     for bone in obj.data.bones:
-        names[bone.name] = len(bones)
-        bones.append(
-            {
-                "name": bone.name,
-                "parent": bone.parent.name if bone.parent else None,
-                "head": _round(bone.head_local),
-                "tail": _round(bone.tail_local),
-                # Its rest place, turn (roll included) and length in armature space, which posing
-                # works from, and whether it deforms meshes.
-                "matrix": _matrix(bone.matrix_local),
-                "deform": bool(bone.use_deform),
-            }
-        )
+        pose = obj.pose.bones.get(bone.name) if obj.pose is not None else None
+        entry = {
+            "name": bone.name,
+            "parent": bone.parent.name if bone.parent else None,
+            "head": _round(bone.head_local),
+            "tail": _round(bone.tail_local),
+            # Its rest place, turn (roll included) and length in armature space, which posing
+            # works from, and whether it deforms meshes.
+            "matrix": _matrix(bone.matrix_local),
+            "deform": bool(bone.use_deform),
+            # How a clip's rotation channels turn it, and how it follows its parent.
+            "rotationMode": pose.rotation_mode if pose is not None else "QUATERNION",
+        }
+        # Blender ignores location keys on a bone connected to its parent.
+        if bone.use_connect:
+            entry["connected"] = True
+        if bone.use_relative_parent:
+            entry["relativeParent"] = True
+        if bone.inherit_scale != "FULL":
+            entry["inheritScale"] = bone.inherit_scale
+        if not bone.use_inherit_rotation:
+            entry["inheritRotation"] = False
+        if not bone.use_local_location:
+            entry["localLocation"] = False
+        bones.append(entry)
     return bones
 
 
@@ -304,11 +316,23 @@ class Snapshots:
         self.meshes: dict[str, tuple[str, dict]] = {}
         # Mesh name -> "smooth", "flat" or "mixed".
         self.shading: dict[str, str] = {}
+        # Clip id -> (sha256 of its clip file, its entry in the snapshot). By id, so an edit that
+        # renames a clip is forgotten by the id it names.
+        self.clips: dict[str, tuple[str, dict]] = {}
+
+    def forget_clips(self, ids=None):
+        """Forgets the clips with these ids, or every clip when given none."""
+        if ids is None:
+            self.clips.clear()
+        else:
+            for each in ids:
+                self.clips.pop(each, None)
 
     def forget(self, names=None):
         if names is None:
             self.meshes.clear()
             self.shading.clear()
+            self.clips.clear()
         else:
             for name in names:
                 self.meshes.pop(name, None)
@@ -360,6 +384,8 @@ class Snapshots:
                 "visible": bool(obj.visible_get()),
                 "modifiers": [_modifier(m) for m in obj.modifiers],
             }
+            if obj.parent is not None and obj.parent_type == "BONE":
+                entry["parentBoneFactor"] = float(obj.parent_bone_head_tail_factor)
             if obj.rotation_mode not in ("QUATERNION", "AXIS_ANGLE"):
                 entry["euler"] = _round(obj.rotation_euler)
             delta = _delta(obj)
@@ -391,6 +417,9 @@ class Snapshots:
             if obj.type == "ARMATURE" and obj.data is not None:
                 entry["bones"] = _bones(obj)
             objects.append(entry)
+        from . import clips
+
+        animation = {"frameRate": clips.frame_rate(), "clips": clips.summaries(folder, self.clips)}
         units = bpy.context.scene.unit_settings
         snapshot = {
             "schema": SCHEMA,
@@ -403,13 +432,19 @@ class Snapshots:
             "objects": objects,
             "meshes": meshes,
             "appearance": appearance,
+            "animation": animation,
         }
         os.makedirs(folder, exist_ok=True)
         _write(
             os.path.join(folder, f"{name}.json"),
             json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
         )
-        return {"objects": len(objects), "meshes": sorted(meshes), "appearance": appearance}
+        return {
+            "objects": len(objects),
+            "meshes": sorted(meshes),
+            "clips": sorted({clip["data"] for clip in animation["clips"]}),
+            "appearance": appearance,
+        }
 
 
 def set_visible(obj, visible: bool):

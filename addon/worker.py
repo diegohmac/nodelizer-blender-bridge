@@ -18,8 +18,9 @@ import uuid
 
 import bpy
 
-from . import assemble, convert, edits, export, runtime, scene_data
+from . import assemble, clips, convert, edits, export, runtime, scene_data
 from .worker_protocol import (
+    CLIPS,
     MAX_LINE_BYTES,
     PROTOCOL,
     RequestError,
@@ -30,6 +31,8 @@ from .worker_protocol import (
 
 COMMAND = "nodelizer_worker"
 _MUTATING = ("load", "import", "add", "assemble", "assemble_parts", "apply")
+# Edits that change which datablocks a clip moves, or scale its curves, so clip files are read again.
+_CLIP_OWNERS = ("delete_object", "join", "separate", "apply_transform", "remesh", "rebuild_quads")
 # Failures that happen before a step changes anything.
 _UNTOUCHED = ("not_loaded", "op_invalid", "op_unsupported", "apply_shared_data", "apply_uneven_rig")
 
@@ -42,16 +45,24 @@ def send(message: dict):
 
 
 def _clear():
-    """An empty scene with Blender's default units, keeping the add-on and preferences loaded."""
+    """An empty scene with Blender's default units, 24 frames a second and frame 1, keeping the
+    add-on and preferences loaded. Actions go too: their fake users would keep them past the purge
+    and make them clips of the next scene."""
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
     for collection in list(bpy.data.collections):
         bpy.data.collections.remove(collection)
+    for action in list(bpy.data.actions):
+        bpy.data.actions.remove(action)
     bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
-    units = bpy.context.scene.unit_settings
+    scene = bpy.context.scene
+    units = scene.unit_settings
     units.system = "METRIC"
     units.scale_length = 1.0
     units.length_unit = "METERS"
+    scene.render.fps = 24
+    scene.render.fps_base = 1.0
+    scene.frame_set(1)
 
 
 class Failure(Exception):
@@ -80,6 +91,9 @@ class Worker:
                 if not os.path.isfile(step["blend"]):
                     raise Failure("load_failed", "the .blend is missing")
                 bpy.ops.wm.open_mainfile(filepath=step["blend"], load_ui=False)
+                # A scene saved before clips had their layout is put in it on every load, the same
+                # way each time, and saved in it by the next commit.
+                clips.normalize()
         except Failure:
             raise
         except Exception as error:  # A damaged file raises whatever it likes.
@@ -97,8 +111,10 @@ class Worker:
         _clear()
         self.snapshots.forget()
         try:
-            convert._import(step["source"], step["root"])
+            with clips.rest_capture() as rest:
+                convert._import(step["source"], step["root"])
             export.pack_files()
+            clips.normalize(rest, step.get("clipNames"))
         except Exception as error:  # Importers raise all kinds of errors on broken files.
             raise Failure("import_failed", str(error)) from error
         scene_data.new_ids()
@@ -113,8 +129,10 @@ class Worker:
             raise Failure("not_loaded", "another scene is loaded")
         before = set(scene_data.scene_objects())
         try:
-            convert._import(step["source"], step["root"])
+            with clips.rest_capture() as rest:
+                convert._import(step["source"], step["root"])
             export.pack_files()
+            clips.normalize(rest, step.get("clipNames"))
         except Exception as error:  # Importers raise all kinds of errors on broken files.
             raise Failure("import_failed", str(error)) from error
         taken = {obj.get(scene_data.ID_PROP) for obj in before}
@@ -169,6 +187,11 @@ class Worker:
             raise Failure(error.code, str(error), error.index) from error
         # Changed meshes make a new mesh file; the others keep theirs.
         self.snapshots.forget(meshes)
+        if any(op["op"] in _CLIP_OWNERS for op in step["ops"]):
+            self.snapshots.forget_clips()
+        else:
+            # A clip edit changes only the clip it names; the others keep their files.
+            self.snapshots.forget_clips({op["clip"] for op in step["ops"] if op["op"] in CLIPS and "clip" in op})
         self.key = step["to"]
         return {"key": self.key, "changed": changed, "reports": reports}
 
@@ -199,7 +222,7 @@ class Worker:
                 if missing:
                     raise Failure("export_failed", "the scene doesn't have an object named")
                 objects = [known[each] for each in step["objects"]]
-            export.export(step["path"], step["format"], objects)
+            export.export(step["path"], step["format"], objects, clips=True)
         except Failure:
             raise
         except Exception as error:
@@ -281,7 +304,7 @@ def execute(argv) -> int:
             "protocol": PROTOCOL,
             "bridgeVersion": runtime.bridge_version(),
             "blenderVersion": bpy.app.version_string,
-            "features": ["rebuild_quads"],
+            "features": ["rebuild_quads", "clips", "clip_edits"],
         }
     )
     for line in _lines(sys.stdin.buffer):

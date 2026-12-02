@@ -76,7 +76,9 @@ addon/
   topology.py            loop cuts, knife cuts, merges, bridges and other changes of topology
   objects.py             joining objects, separating part of a mesh, and voxel remeshing
   uvs.py                 UV layer edits: UVs, pins, new layers, seams, unwrapping, packing
-  scene_data.py          snapshots: objects, meshes and materials, written for the host
+  scene_data.py          snapshots: objects, meshes, materials and clips, written for the host
+  clips.py               animation clips: their layout in the scene and the clip file
+  fbx_takes.py           one FBX take per clip
   meshfile.py            the editable mesh file
   runtime.py             the state of the bridge in this Blender
 scripts/build.py         builds the extension zip

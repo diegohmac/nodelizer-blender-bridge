@@ -73,6 +73,17 @@ SOLVES = ("unwrap_uvs", "pack_uvs")
 # Edits of UV layers: corners' UVs and pins, new layers, which layer is active or rendered, seams,
 # and the layouts Blender works out.
 UVS = ("set_uvs", "pin_uvs", "add_uv_layer", "set_uv_layer", "mark_seams", *SOLVES)
+# Edits of animation clips. They name no components, and all but untie_curves name no object.
+CLIPS = (
+    "add_clip",
+    "remove_clip",
+    "rename_clip",
+    "set_clip",
+    "set_frame_rate",
+    "set_curves",
+    "remove_curves",
+    "untie_curves",
+)
 OPS = (
     "set_transform",
     "apply_transform",
@@ -84,6 +95,7 @@ OPS = (
     *OBJECTS,
     *WEIGHTS,
     *UVS,
+    *CLIPS,
 )
 # Edits that name no components, so they may follow a change of topology on the same mesh.
 UNNUMBERED = (
@@ -99,6 +111,7 @@ UNNUMBERED = (
     "remesh",
     "rebuild_quads",
     "delete_object",
+    *CLIPS,
 )
 # The most objects one join takes in, and the most a separation makes.
 MAX_JOINED = 1000
@@ -138,7 +151,35 @@ _SET_OF = {
     "fill": ("edges",),
 }
 SOURCE_EXTENSIONS = (".glb", ".fbx", ".obj", ".stl", ".usdz")
+# The names `import` and `add` give clips by the names they arrive with, like a catalog's.
+MAX_CLIP_NAMES = 5000
+MAX_CLIP_NAME_TEXT = 255
 OUTPUT_FORMATS = ("glb", "fbx")
+# Blender's own limit on frames.
+MAX_FRAME = 1_048_574
+# Blender keeps a clip's name, like any name, to 63 bytes.
+MAX_NAME_BYTES = 63
+# The characters JavaScript's trim() removes, so a name passes the host's own check.
+TRIM = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+# The most channels one set_curves or remove_curves names, and the most keys one set_curves holds.
+MAX_CURVE_CHANNELS = 10_000
+MAX_CURVE_KEYS = 16_000_000
+# The paths a clip edit may name, with how many numbers each has. Shape keys aren't edited here.
+CURVE_PATHS = (
+    ("location", 3),
+    ("rotation_quaternion", 4),
+    ("rotation_euler", 3),
+    ("rotation_axis_angle", 4),
+    ("scale", 3),
+)
+# A bone's name in a clip edit, as in a clip file.
+MAX_BONE_NAME = 255
+# The frame rates a scene may be given.
+MIN_FRAME_RATE = 1
+MAX_FRAME_RATE = 240
 
 
 class RequestError(Exception):
@@ -552,6 +593,131 @@ def _check_objects(op) -> dict:
     return out
 
 
+def clip_name_problem(value) -> str | None:
+    """Why `value` can't be a clip's name, or None: 1 to 63 bytes of UTF-8, no NUL, and nothing
+    for trim() to remove at either end."""
+    if not isinstance(value, str) or not value:
+        return "a clip name is 1 to 63 bytes"
+    if "\0" in value or len(value.encode("utf-8")) > MAX_NAME_BYTES:
+        return "a clip name is 1 to 63 bytes"
+    if value.strip(TRIM) != value:
+        return "a clip name has no space at either end"
+    return None
+
+
+def _clip_id(value, what: str) -> str:
+    if not isinstance(value, str) or not _OBJECT_ID.match(value):
+        raise RequestError(f"{what} isn't a clip id", "op_invalid")
+    return value
+
+
+def _frame_range(value) -> list[float]:
+    """A clip's range: two frames within Blender's limit, the start no later than the end."""
+    if not isinstance(value, list) or len(value) != 2:
+        raise RequestError("range is [start, end]", "op_invalid")
+    frames = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise RequestError("range needs numbers", "op_invalid")
+        number = float(item)
+        if not math.isfinite(number) or abs(number) > MAX_FRAME:
+            raise RequestError("range is out of range", "op_invalid")
+        frames.append(number)
+    if frames[0] > frames[1]:
+        raise RequestError("range starts after it ends", "op_invalid")
+    return frames
+
+
+def _clip_name(value) -> str:
+    problem = clip_name_problem(value)
+    if problem:
+        raise RequestError(problem, "op_invalid")
+    return value
+
+
+def _curve_channel(value) -> dict:
+    """One channel a remove_curves names: an object, maybe a bone, a path and an index."""
+    if not isinstance(value, dict):
+        raise RequestError("a channel is an object", "op_invalid")
+    keys = set(value)
+    if not {"object", "path", "index"} <= keys or keys - {"object", "bone", "path", "index"}:
+        raise RequestError("a channel takes object, bone, path and index", "op_invalid")
+    out = {"object": _object_id_of(value["object"])}
+    if "bone" in value:
+        bone = value["bone"]
+        if not isinstance(bone, str) or not 1 <= len(bone) <= MAX_BONE_NAME or "\0" in bone:
+            raise RequestError("a bone name is 1 to 255 characters", "op_invalid")
+        out["bone"] = bone
+    widths = dict(CURVE_PATHS)
+    if value["path"] not in widths:
+        raise RequestError("a channel's path is one of " + ", ".join(widths), "op_invalid")
+    out["path"] = value["path"]
+    out["index"] = _whole(value["index"], 0, widths[value["path"]] - 1, "channel index")
+    return out
+
+
+def _object_id_of(value) -> str:
+    if not isinstance(value, str) or not _OBJECT_ID.match(value):
+        raise RequestError("bad object id", "op_invalid")
+    return value
+
+
+def _check_clips(op) -> dict:
+    """An edit of a clip, with only the fields it may have. Only untie_curves names an object."""
+    kind = op["op"]
+    if kind == "set_frame_rate":
+        _fields(op, {"op", "rate"})
+        rate = op["rate"]
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            raise RequestError("rate needs a number", "op_invalid")
+        if not math.isfinite(rate) or not MIN_FRAME_RATE <= rate <= MAX_FRAME_RATE:
+            raise RequestError("rate is 1 to 240 frames a second", "op_invalid")
+        return {"op": kind, "rate": float(rate)}
+    if kind == "add_clip":
+        _fields(op, {"op", "clip", "name", "range"}, {"copy"})
+    elif kind == "remove_clip":
+        _fields(op, {"op", "clip"})
+    elif kind == "rename_clip":
+        _fields(op, {"op", "clip", "name"})
+    elif kind == "set_clip":
+        _fields(op, {"op", "clip", "range"})
+    elif kind == "set_curves":
+        _fields(op, {"op", "clip", "channels", "count", "data", "file"})
+    elif kind == "remove_curves":
+        _fields(op, {"op", "clip", "channels"})
+    else:
+        _fields(op, {"op", "clip", "object"})
+    out = {"op": kind, "clip": _clip_id(op["clip"], "clip")}
+    if "name" in op:
+        out["name"] = _clip_name(op["name"])
+    if "range" in op:
+        out["range"] = _frame_range(op["range"])
+    if "copy" in op:
+        out["copy"] = _clip_id(op["copy"], "copy")
+    if kind == "untie_curves":
+        out["object"] = _object_id_of(op["object"])
+    if kind == "set_curves":
+        channels, count = op["channels"], op["count"]
+        out["channels"] = _whole(channels, 1, MAX_CURVE_CHANNELS, "channel count")
+        out["count"] = _whole(count, channels, MAX_CURVE_KEYS, "key count")
+        if not isinstance(op["data"], str) or not _SHA.match(op["data"]):
+            raise RequestError("bad curves file hash", "op_invalid")
+        out["data"] = op["data"]
+        try:
+            out["file"] = _path(op["file"], (".bin",), "file")
+        except RequestError as error:
+            raise RequestError(str(error), "op_invalid") from error
+    if kind == "remove_curves":
+        channels = op["channels"]
+        if not isinstance(channels, list) or not 1 <= len(channels) <= MAX_CURVE_CHANNELS:
+            raise RequestError(f"channels lists 1 to {MAX_CURVE_CHANNELS} channels", "op_invalid")
+        out["channels"] = [_curve_channel(each) for each in channels]
+        named = {(c["object"], c.get("bone"), c["path"], c["index"]) for c in out["channels"]}
+        if len(named) != len(channels):
+            raise RequestError("channels names a channel twice", "op_invalid")
+    return out
+
+
 def _check_shading(op) -> dict:
     """Smooth by angle, the angle in degrees from 0 to 180, or flat, which takes no angle."""
     out = {"op": "set_shading", "object": _object(op)}
@@ -574,6 +740,9 @@ def check_op(op, index: int) -> dict:
     if not isinstance(op, dict) or op.get("op") not in OPS:
         raise RequestError("unknown operation", "op_invalid", index)
     try:
+        # Clip edits first: seven of them have no object to read.
+        if op["op"] in CLIPS:
+            return _check_clips(op)
         if op["op"] in TOPOLOGY:
             return _check_topology(op)
         if op["op"] in OBJECTS:
@@ -682,6 +851,22 @@ def _object_id(value, what: str) -> str:
     return value
 
 
+def _clip_names(step, out: dict) -> dict:
+    """`clipNames`, when the step has it: at most 5,000 names, each key and value 1 to 255
+    characters with no NUL."""
+    if "clipNames" not in step:
+        return out
+    names = step["clipNames"]
+    if not isinstance(names, dict) or len(names) > MAX_CLIP_NAMES:
+        raise RequestError("clipNames is an object of at most 5,000 names")
+    for key, value in names.items():
+        for text in (key, value):
+            if not isinstance(text, str) or not 1 <= len(text) <= MAX_CLIP_NAME_TEXT or "\0" in text:
+                raise RequestError("a clip name is 1 to 255 characters")
+    out["clipNames"] = dict(names)
+    return out
+
+
 def _parts(step, at_least: int) -> tuple[list[dict], list[dict]]:
     """The parts a scene is built from, each a model the host placed, and the copies of them.
 
@@ -742,21 +927,22 @@ def check_step(step) -> dict:
         }
     if kind == "import":
         source, root = _source(step.get("source"))
-        return {
-            "type": "import",
-            "key": _key(step.get("key"), "key"),
-            "source": source,
-            "root": root,
-        }
+        return _clip_names(
+            step,
+            {"type": "import", "key": _key(step.get("key"), "key"), "source": source, "root": root},
+        )
     if kind == "add":
         source, root = _source(step.get("source"))
-        return {
-            "type": "add",
-            "from": _key(step.get("from"), "from"),
-            "to": _key(step.get("to"), "to"),
-            "source": source,
-            "root": root,
-        }
+        return _clip_names(
+            step,
+            {
+                "type": "add",
+                "from": _key(step.get("from"), "from"),
+                "to": _key(step.get("to"), "to"),
+                "source": source,
+                "root": root,
+            },
+        )
     if kind == "assemble":
         parts, copies = _parts(step, 0)
         named = {part["id"] for part in parts}

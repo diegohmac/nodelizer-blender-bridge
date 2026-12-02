@@ -26,7 +26,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from . import scene_data, topology
+from . import clips, scene_data, topology
 from .worker_protocol import MAX_REMESH_CELLS, MAX_SEPARATED, RequestError
 
 
@@ -81,12 +81,15 @@ def delete(op: dict, obj) -> tuple[dict, list]:
         _move_under(child, above)
     data = obj.data
     removed = obj.get(scene_data.ID_PROP)
+    # Its slots in every clip go with it, unless another object still plays them.
+    slots = clips.leaving([obj])
     bpy.data.objects.remove(obj, do_unlink=True)
     if data is not None and data.users == 0:
         try:
             bpy.data.batch_remove([data])
         except Exception:  # Data Blender won't remove by hand goes with the next purge.
             pass
+    clips.drop_unowned(slots)
     nothing = {"vertices": 0, "edges": 0, "faces": 0}
     return {"object": op["object"], "counts": nothing, "added": nothing, "removed": [removed]}, []
 
@@ -184,6 +187,9 @@ def join(op: dict, target, sources: list) -> tuple[dict, list]:
     """Joins `sources` into `target`. Returns the report and the meshes that changed."""
     before = _counts(target.data)
     removed = [source.get(scene_data.ID_PROP) for source in sources]
+    # The slots of the objects joined in go with them, unless another object still plays them.
+    # The one joined into keeps its own.
+    slots = clips.leaving(sources)
     bpy.context.view_layer.update()
     gone = set(sources)
     # A target under one of the objects that go moves up to the nearest parent that stays.
@@ -217,6 +223,7 @@ def join(op: dict, target, sources: list) -> tuple[dict, list]:
     for data in old:
         if data.users == 0:
             bpy.data.meshes.remove(data)
+    clips.drop_unowned(slots)
     after = _counts(mesh)
     report = {
         "object": op["object"],
@@ -331,8 +338,11 @@ def remesh(op: dict, obj) -> tuple[dict, list]:
         _fail("the mesh has no faces", "op_failed")
     if _longest(mesh) / op["voxel_size"] > MAX_REMESH_CELLS:
         _fail("the voxel size is too small for the mesh", "op_failed")
+    # The slots of the shape keys a remesh clears go, unless another object still plays them.
+    slots = clips.leaving([mesh.shape_keys])
     if mesh.shape_keys is not None:
         obj.shape_key_clear()
+    clips.drop_unowned(slots)
     mesh.remesh_voxel_size = op["voxel_size"]
     mesh.remesh_voxel_adaptivity = 0.0
     mesh.use_remesh_fix_poles = False
